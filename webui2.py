@@ -655,6 +655,11 @@ def discovered_models(max_age=120.0):
         try:
             extra = [u.strip() for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or "") if u.strip()]
             from dqa_common import normalize_server_url
+            if SETTINGS.get("attach"):
+                # the attach URL doubles as a discovery backend: the natural
+                # place to paste "my ollama / my llama-server" is the attach
+                # field, and a reachable server gets its models discovered too
+                extra.append(SETTINGS["attach"])
             _DISCO["models"] = discover_all([normalize_server_url(u) for u in extra],
                                             include_registry=True)
         except Exception as e:
