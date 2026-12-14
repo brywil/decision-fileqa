@@ -1,1 +1,8 @@
 pillow>=10
+
+# PDF support (text extraction + page rendering) shells out to poppler's
+# pdftotext and pdftoppm. These are SYSTEM packages, not pip-installable:
+#   Linux:   sudo apt install poppler-utils
+#   macOS:   brew install poppler
+#   Windows: scoop install poppler  or  the Release zip from
+#            github.com/oschwartz10612/poppler-windows (add its bin/ to PATH)

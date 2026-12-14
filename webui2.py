@@ -64,9 +64,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question, require_pdf_tools,
                         discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil, backend_image_urls, 
-                        normalize_server_url, pillow_available, probe_backends, remote_spec, system_one,
+                        normalize_server_url, pdf_tools_missing, pillow_available, probe_backends, remote_spec, system_one,
                         normalize_server_url, system_one,
                         normalize_systemone_answers, sanitize_question, system_one)
 from webui import build_question_set  # shared question validator
@@ -189,6 +189,7 @@ def stage_upload(name, raw):
 
 # --- content -> state (same passes as the ask_* scripts, v1's build_parts) -----
 def pdf_text(pdf):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     try:
         txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
                              check=True, capture_output=True, text=True, timeout=60).stdout
@@ -198,6 +199,7 @@ def pdf_text(pdf):
 
 
 def pdf_pages(path, hid, dpi, max_pages):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     out_dir = PAGES_DIR / hid[:16]
     out_dir.mkdir(parents=True, exist_ok=True)
     cached = sorted(out_dir.glob("page-*.jpg"))
@@ -405,11 +407,12 @@ def ensure_server(model_name):
             d = vision_first[0]
             try:
                 save_settings({"model": d["id"]})
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[webui2] WARNING: steering to {d['id']} could not be persisted to "
+                      f"settings.json ({e.__class__.__name__}: {e}); it applies to this session only")
             srv = DiscoveredModel(d["id"], d)
             RESIDENT.update(model=d["id"], srv=srv, attach=attach)
-            print(f"[webui2] attachanswered: {attach} does not serve {model_name!r}; "
+            print(f"[webui2] attach answered: {attach} does not serve {model_name!r}; "
                   f"steered to discovered {d['id']} (decision{'+vision' if d.get('vision') else ''})")
             return srv, True
         RESIDENT.update(model=model_name, srv=srv, attach=attach)
@@ -669,16 +672,18 @@ def local_addresses():
                              capture_output=True, text=True, timeout=10).stdout
         for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
             addrs.add(m.group(1))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[webui2] 'ip addr' not usable ({e.__class__.__name__}); falling back "
+              "to socket-based address discovery")
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect_ex(("8.8.8.8", 80))  # no packet sent; reveals the primary route
         addrs.add(s.getsockname()[0])
         s.close()
         addrs.update(socket.gethostbyname_ex(socket.gethostname())[1])
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[webui2] socket address discovery failed ({e.__class__.__name__}); "
+              "SELF_ENDPOINT falls back to loopback")
     return addrs
 
 
@@ -972,10 +977,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     status, rbody = relay_multipart(ctype, body, endpoint)
                     parsed = None
+                    parsed, raw_note = None, ""
                     try:
                         parsed = json.loads(rbody)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        raw_note = f" (reply was not JSON: {e.__class__.__name__}; first 200 chars: {rbody[:200]!r})"
+                        print(f"[webui2] relay reply not JSON: {raw_note}")
                     log_row({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "via": "relay",
                              "endpoint": endpoint, "http_status": status,
                              "files": [f[1] for f in files],
@@ -1560,6 +1567,13 @@ def main():
               "uploads and PDF page rendering will answer with an error until you install it:")
         print("[webui2]     py -m pip install pillow")
         print("[webui2] (restart this app afterwards; nothing else is needed)")
+    missing_tools = pdf_tools_missing()
+    if missing_tools:
+        print(f"[webui2] DEPENDENCY MISSING: poppler ({' and '.join(missing_tools)}). PDF uploads of "
+              "new documents will answer with an error until installed:")
+        print("[webui2]     Linux: sudo apt install poppler-utils  |  macOS: brew install poppler  |  "
+              "Windows: scoop install poppler (bin/ on PATH)")
+        print("[webui2] text, .docx and image questions are unaffected.")
     import atexit
     atexit.register(stop_all)
     adopt_live_server()

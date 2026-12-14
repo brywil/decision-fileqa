@@ -29,7 +29,7 @@ RUNS:
 import argparse, subprocess, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR, require_pdf_tools,
                         chat_question, control_ask, control_extract, control_render, encode_image,
                         import_pil, image_system_one, load_question_spec,
                         normalize_systemone_answers, resolve_selection,
@@ -66,6 +66,7 @@ PDF_PAGE_QUESTIONS = {
 
 
 def pdf_pages(pdf, dpi, max_pages, workdir):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     """pdftoppm -> list of rendered page paths, prefix-N. Returns [] on failure
     so the page pass records a clean error instead of crashing the text pass."""
     prefix = workdir / Path(pdf).stem
@@ -81,6 +82,7 @@ def pdf_pages(pdf, dpi, max_pages, workdir):
 
 
 def pdf_text(pdf, max_chars):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     try:
         txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
                              check=True, capture_output=True, text=True, timeout=60).stdout

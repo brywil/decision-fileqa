@@ -476,6 +476,27 @@ def encode_image(img, max_side, quality=88):
     return f"data:image/jpeg;base64,{b64}"
 
 
+def pdf_tools_missing():
+    """The poppler binaries the PDF text/page passes shell out to. Checked with
+    shutil.which so an environment without them names the gap the same way the
+    Pillow gate does."""
+    return [t for t in ("pdftotext", "pdftoppm") if shutil.which(t) is None]
+
+
+def require_pdf_tools():
+    """PDF support gate: raises a catchable, per-OS actionable error when the
+    poppler binaries are missing (same contract as the Pillow gate); returns
+    True on success so callers and tests can assert the presence path."""
+    missing = pdf_tools_missing()
+    if missing:
+        raise RuntimeError(
+            "PDF support needs poppler's " + " and ".join(missing) + ". Install and "
+            "re-run:  Linux: sudo apt install poppler-utils  |  macOS: brew install poppler  |  "
+            "Windows: scoop install poppler  (or the Release zip at "
+            "github.com/oschwartz10612/poppler-windows, bin/ on PATH)")
+    return True
+
+
 def import_pil():
     """Runtime dependency gate. Raises RuntimeError (not SystemExit) so request
     handlers catch it and answer the browser with the fix instead of leaving a

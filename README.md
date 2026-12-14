@@ -30,7 +30,10 @@ Samples are generated from checked-in sources (a drawn PNG, PostScript printed
 via `ps2pdf`, two written text files), so nothing is a black box. Add your own
 documents with `--files`; answers for arbitrary files are recorded unchecked.
 
-**Requirements**: Python ≥3.9 with Pillow (`py -m pip install -r requirements.txt`), and one reachable backend — Ollama
+**Requirements**: Python ≥3.9, `py -m pip install -r requirements.txt` (Pillow is the
+only pip dependency), poppler's `pdftotext`/`pdftoppm` on PATH for the PDF passes
+(`apt install poppler-utils` / `brew install poppler` / `scoop install poppler`),
+and one reachable backend — Ollama
 ≥0.35 for `/v1/systemone` (vision-capable decision models on ≥0.40), a
 llama.cpp ≥1.1 build with `server-decision.cpp`, or any OpenAI-compatible
 server for the control side. `ollama pull` handles the Ollama side; `fetch.sh`

@@ -49,7 +49,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, Server, control_ask, chat_question,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, Server, control_ask, chat_question, require_pdf_tools,
                         encode_image, free_gb, image_system_one, import_pil,
                         normalize_systemone_answers, sanitize_question, system_one)
 
@@ -134,6 +134,7 @@ def save_index():
 
 # --- state assembly -----------------------------------------------------------
 def pdf_text(pdf):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     try:
         txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
                              check=True, capture_output=True, text=True, timeout=60).stdout
@@ -143,6 +144,7 @@ def pdf_text(pdf):
 
 
 def pdf_pages(item, dpi, max_pages):
+    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
     """Rasterize (cached) like ask_pdf.pdf_pages: pdftoppm -> sorted jpg paths."""
     out_dir = PAGES_DIR / item["id"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -338,7 +340,8 @@ def adopt_live_server():
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=3) as r:
                 d = json.loads(r.read().decode())
             model_id = (d.get("data") or [{}])[0].get("id") or ""
-        except Exception:
+        except Exception as e:
+            print(f"[webui] adopt skipped for {name} on :{port}: {e.__class__.__name__}: {e}")
             continue
         expect = spec["model"].removesuffix(".gguf")
         if model_id and expect not in model_id:

@@ -56,6 +56,14 @@ def main():
                                           "http_proxy", "https_proxy", "all_proxy") if os.environ.get(k)}
     print("proxy env:", proxies or "none set")
     print("DQA_BACKEND_URL:", os.environ.get("DQA_BACKEND_URL") or "not set")
+    import shutil
+    missing = [t for t in ("pdftotext", "pdftoppm") if shutil.which(t) is None]
+    if missing:
+        print(f"poppler: MISSING ({', '.join(missing)}) — PDF questions will error. "
+              "Linux: apt install poppler-utils | macOS: brew install poppler | "
+              "Windows: scoop install poppler")
+    else:
+        print("poppler: pdftotext + pdftoppm present")
 
     any_backend = False
     for base in c.backend_urls([b for b in (args.backend or []) if b]):

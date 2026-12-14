@@ -157,6 +157,30 @@ def image_payloads_are_shaped_per_backend():
 
 
 @test
+def missing_poppler_surfaces_actionable_runtimeerror(monkey=None):
+    # the PDF gate must name the missing binaries and the per-OS install hint,
+    # catchable in the request path like the Pillow gate
+    import shutil
+    saved_which = shutil.which
+    def fake_which(cmd):
+        return None if cmd in ("pdftotext", "pdftoppm") else saved_which(cmd)
+    shutil.which = fake_which
+    try:
+        try:
+            c.require_pdf_tools()
+            raise AssertionError("require_pdf_tools passed without poppler")
+        except RuntimeError as e:
+            assert "pdftotext" in str(e) and "poppler" in str(e) and "Windows" in str(e)
+        except SystemExit as e:
+            raise AssertionError(f"SystemExit leaks into the request path: {e}")
+    finally:
+        shutil.which = saved_which
+    # present case: no raise
+    if shutil.which("pdftotext"):
+        assert c.require_pdf_tools() is True
+
+
+@test
 def missing_pillow_raises_catchable_runtimeerror():
     # a missing dependency must surface as a catchable, actionable error at
     # request time (json error), never as a thread-killing SystemExit
