@@ -66,8 +66,7 @@ sys.path.insert(0, str(REPO))
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
                         discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil,
-                        normalize_server_url, remote_spec, system_one,
-                        normalize_server_url, system_one,
+                        normalize_server_url, probe_backends, remote_spec, system_one,
                         normalize_server_url, system_one,
                         normalize_systemone_answers, sanitize_question, system_one)
 from webui import build_question_set  # shared question validator
@@ -666,6 +665,33 @@ def primary_address():
 _DISCO = {"at": 0.0, "models": []}
 
 
+_PROBE = {"at": 0.0, "rows": []}
+
+
+def backend_probe_rows(max_age=30.0):
+    """Fresh-enough backend diagnostics for the settings modal: the answer to
+    "why is my server not showing", rendered in the UI itself, probed fresh
+    (short TTL) whenever the modal is opened."""
+    now = time.time()
+    if now - _PROBE["at"] < max_age:
+        return _PROBE["rows"]
+    with LOCK:
+        if time.time() - _PROBE["at"] < max_age:
+            return _PROBE["rows"]
+        try:
+            extra = [u.strip() for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or "") if u.strip()]
+            if SETTINGS.get("attach"):
+                extra.append(SETTINGS["attach"])
+            from dqa_common import normalize_server_url
+            _PROBE["rows"] = probe_backends([normalize_server_url(u) for u in extra],
+                                            include_registry=True)
+        except Exception as e:
+            print(f"[webui2] backend probe failed: {e.__class__.__name__}: {e}")
+            _PROBE["rows"] = []
+        _PROBE["at"] = time.time()
+        return _PROBE["rows"]
+
+
 def discovered_models(max_age=120.0):
     """Backend discovery with a TTL: status polls every ~3 s must not rescan
     every backend; a lock keeps one sweep at a time and results older than
@@ -715,6 +741,7 @@ def status_snapshot():
             "ports": ports, "settings": SETTINGS, "self_endpoint": SELF_ENDPOINT,
             "attached": RESIDENT["attach"] or SETTINGS.get("attach"),
             "discovered": discovered_models(),
+            "probe": backend_probe_rows(),
             "port": ARGS.port,
             "local_ips": sorted(a for a in local_addresses() if a not in ("localhost",)),
             "listen_all": BIND_HOST in ("0.0.0.0", "::")}
@@ -801,7 +828,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/api/status":
-                self._json(200, status_snapshot())
+                try:
+                    self._json(200, status_snapshot())
+                except Exception as e:
+                    print(f"[webui2] /api/status failed: {e.__class__.__name__}: {e}")
+                    self._json(500, {"ok": False, "error": f"{e.__class__.__name__}: {e}",
+                                     "hint": "the webui2 console has the traceback"})
             elif self.path == "/api/settings":
                 self._json(200, {"ok": True, "settings": SETTINGS})
             elif self.path == "/favicon.ico":
@@ -1020,6 +1052,8 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
   <label style="margin-top:12px">Discovery backends (optional, comma-separated)</label>
   <input type="text" id="s-backends" placeholder="http://192.168.1.20:11434, http://gpu-box:8080">
   <div class="tiny" style="margin-top:4px">extra /v1/systemone backends to auto-discover models from (Ollama on another box, llama-servers anywhere); empty = defaults only (local Ollama :11434, :8080, registry)</div>
+  <label style="margin-top:12px">Backend diagnostics</label>
+  <div class="tiny" id="s-disco-diag" style="white-space:pre-wrap;font-family:ui-monospace,monospace;margin-top:4px">probing backend candidates...</div>
   <label>Model</label>
   <select id="s-model"></select>
   <label>Question</label>
@@ -1057,6 +1091,31 @@ let staged = [], settings = null, lastDisco = [], selfEndpoint = "", localIps = 
 
 function $(id){return document.getElementById(id)}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+let lastProbe = [];
+
+function renderBackendDiag(rows){
+  const el = $("s-disco-diag");
+  if(!el) return;
+  if(!rows){ el.textContent = "probing..."; return; }
+  if(!rows.length){ el.textContent = "no candidate backends answered"; return; }
+  el.textContent = rows.map(function(r){
+    let s = r.base + " -- " + (r.reachable
+      ? (r.server + ", " + r.models.length + " model(s)"
+         + (r.models.length ? ": " + r.models.slice(0,6).map(function(m){
+              return m.id + (m.kind==="decision" ? " [decision]" : "")
+                   + (m.vision ? " [vision]":"");}).join(", ")
+              + (r.models.length>6 ? " ..." : "") : ""))
+      : ("unreachable: " + (r.detail || "")));
+    if(r.reachable && r.models.length){
+      const mark = r.systemone === true ? "decision-capable"
+                 : r.systemone === "endpoint" ? "route present, model refuses" : "absent";
+      s += "\n    /v1/systemone via " + (r.models[0]||{}).id + ": " + mark
+         + (r.detail ? "  (" + r.detail + ")" : "");
+    }
+    return s;
+  }).join("\n");
+}
+
 function isSelfEndpoint(ep){
   try{
     const u = new URL(ep);
@@ -1079,7 +1138,12 @@ async function pollStatus(){
         return esc(d.id) + (d.vision ? "👁" : "") + (d.kind === "decision" ? " ·D" : "") + " @" + (d.base||"").replace("http://127.0.0.1:", ":");
     });
     $("st-disco").textContent = dd.length ? ("discovered: " + chips.join(", ") + (dd.length > 4 ? " +" + (dd.length - 4) : "")) : "no backends discovered — is Ollama running? (ollama serve, then ollama pull d3:2b)";
+    lastProbe = s.probe || [];
     if(!settings){ settings = s.settings; renderConfig(); fillModal(lastDisco); }
+    const diagEl = $("s-disco-diag");
+    if(diagEl && diagEl.textContent.indexOf("--") !== -1 || (diagEl && diagEl.textContent.indexOf("no candidate") !== -1)){
+        renderBackendDiag(lastProbe);
+    }
   }catch(e){}
 }
 setInterval(pollStatus, 3000); pollStatus();
@@ -1112,6 +1176,7 @@ function fillModal(disco){
   $("s-endpoint").value = settings.endpoint || "";
   $("s-attach").value = settings.attach || "";
   $("s-backends").value = settings.backends || "";
+  renderBackendDiag(lastProbe);
   let ids = Object.keys(MODELS);
   (disco||[]).forEach(function(d){ if(ids.indexOf(d.id)<0) ids.push(d.id); });
   $("s-model").innerHTML = ids.map(function(n){

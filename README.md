@@ -199,6 +199,24 @@ attach the backend to a llama-server you manage elsewhere.
   the drawn shapes image is exact by construction because the drawing code and
   the expectations live in the same directory.
 
+## Tests
+
+```sh
+python tests/test_suite.py --live --webui
+```
+
+- **Offline by default** (seconds, no backend): the regressions already paid for
+  as cases — `/v1` suffix stripping, ollama-vs-llamacpp image payload shaping,
+  question spec validation, reply parsing, answer normalization across both
+  wires, NTFS-safe sidecar names, probe verdict mapping. Exits 1 on failure.
+- **`--live`**: the same checks the UI and ask scripts perform, discovered from
+  the reachable backends (Ollama first), skipping loudly with the reason:
+  discovery, one-pass text decisions with distributions, image decisions on a
+  vision model against drawn ground truth, the generative control parse.
+- **`--webui`**: boots webui2.py on an ephemeral port and checks status
+  discovery payload + settings round-trip.
+- On Windows, the same file runs with `py .\tests\test_suite.py --live`.
+
 ## Licensing
 
 Code: MIT (see `LICENSE`). Model **checkpoints** pulled by `ollama` or
