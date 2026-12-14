@@ -29,7 +29,7 @@ WHAT IS WRITTEN. One result JSON per (task, model) under results/, plus one
 append-only JSONL line per (task, model, file) one sidecar per run: request, load, timings, answers, the versions that matter.
 """
 
-import atexit, base64, contextlib, fnmatch, io, json, os, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
+import atexit, base64, contextlib, fnmatch, io, json, os, re, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
 
 # Backend traffic is local-network by design (Ollama/llama-server on this box or
 # the LAN), yet urllib honors HTTP(S)_PROXY environment variables — and on
