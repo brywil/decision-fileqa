@@ -693,6 +693,22 @@ def backend_probe_rows(max_age=30.0):
 
 
 def discovered_models(max_age=120.0):
+    """The chip/dropdown's model list. This USED to have its own probing path
+    (discover_all) that worked on one box and silently returned [] on another
+    while the boot banner's newer probe_backends walk found everything — a
+    two-probe-implementation divergence you can't debug from the console.
+
+    There is now exactly one probe implementation: backend_probe_rows() (the
+    same one the boot banner prints), flattened into descriptors here."""
+    out, seen = [], set()
+    for row in backend_probe_rows(max_age=max_age):
+        for m in row["models"]:
+            key = (m["id"], row["base"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({**m, "base": row["base"]})
+    return out
     """Backend discovery with a TTL: status polls every ~3 s must not rescan
     every backend; a lock keeps one sweep at a time and results older than
     max_age are refreshed by whoever gets there first."""
