@@ -699,7 +699,8 @@ def discovered_models(max_age=120.0):
     two-probe-implementation divergence you can't debug from the console.
 
     There is now exactly one probe implementation: backend_probe_rows() (the
-    same one the boot banner prints), flattened into descriptors here."""
+    same one the boot banner prints), flattened into descriptors here; the
+    older TTL body below it was unreachable dead code and is gone."""
     out, seen = [], set()
     for row in backend_probe_rows(max_age=max_age):
         for m in row["models"]:
@@ -708,30 +709,9 @@ def discovered_models(max_age=120.0):
                 continue
             seen.add(key)
             out.append({**m, "base": row["base"]})
+    if not out and _PROBE.get("error"):
+        out = []  # empty but explainable; status carries the reason
     return out
-    """Backend discovery with a TTL: status polls every ~3 s must not rescan
-    every backend; a lock keeps one sweep at a time and results older than
-    max_age are refreshed by whoever gets there first."""
-    now = time.time()
-    if now - _DISCO["at"] < max_age:
-        return _DISCO["models"]
-    with LOCK:
-        if time.time() - _DISCO["at"] < max_age:
-            return _DISCO["models"]
-        try:
-            extra = [u.strip() for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or "") if u.strip()]
-            from dqa_common import normalize_server_url
-            if SETTINGS.get("attach"):
-                # the attach URL doubles as a discovery backend: the natural
-                # place to paste "my ollama / my llama-server" is the attach
-                # field, and a reachable server gets its models discovered too
-                extra.append(SETTINGS["attach"])
-            _DISCO["models"] = discover_all([normalize_server_url(u) for u in extra],
-                                            include_registry=True)
-        except Exception as e:
-            print(f"[webui2] discovery failed: {e.__class__.__name__}: {e}")
-        _DISCO["at"] = time.time()
-        return _DISCO["models"]
 
 
 def model_choices():
@@ -1153,7 +1133,10 @@ async function pollStatus(){
     const chips = dd.slice(0, 4).map(function(d){
         return esc(d.id) + (d.vision ? "👁" : "") + (d.kind === "decision" ? " ·D" : "") + " @" + (d.base||"").replace("http://127.0.0.1:", ":");
     });
-    $("st-disco").textContent = dd.length ? ("discovered: " + chips.join(", ") + (dd.length > 4 ? " +" + (dd.length - 4) : "")) : "no backends discovered — is Ollama running? (ollama serve, then ollama pull d3:2b)";
+    const reason = (!dd.length && s.disco_error) ? (s.disco_error) : null;
+    $("st-disco").textContent = dd.length ? ("discovered: " + chips.join(", ") + (dd.length > 4 ? " +" + (dd.length - 4) : ""))
+        : reason ? ("discovery error: " + reason)
+        : "no backends discovered - is Ollama running? (ollama serve, then ollama pull d3:2b)";
     lastProbe = s.probe || [];
     if(!settings){ settings = s.settings; renderConfig(); fillModal(lastDisco); }
     const diagEl = $("s-disco-diag");
