@@ -961,13 +961,14 @@ def discover_all(urls=None, include_registry=True):
 
 def _canned_match(discovered_id):
     """Registry provenance for a discovered id: d1-2B-Q8_0... matches the
-    canned d1-2B entry, so origin/params/released survive discovery."""
-    low = discovered_id.lower()
+    canned d1-2B entry, so origin/params/released survive discovery. Ollama
+    ids use ':' between family and tag (d1-omni:2b); both spellings compare."""
+    low = discovered_id.lower().replace(":", "-")
     for name in MODELS:
         stem = Path(MODELS[name]["model"]).stem.lower()
         for cut in ("-q8_0", "-f16", "-bf16", "-q4_k_m", "-q4_0"):
             stem = stem.replace(cut, "")
-        if stem and (stem in low or name.lower() in low):
+        if stem and (stem in low or name.lower().replace(":", "-") in low):
             return name
     return None
 

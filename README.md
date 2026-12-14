@@ -102,6 +102,14 @@ and Ollama both serve most of them behind `/v1/systemone`:
 | decider-2b/4b/35b-a3b | Mapika | 2026-09→ | Qwen3.5 | — (own runtime) |
 | T-Decision-1-4B | t-tech (T-Bank) | 2026-12 | Qwen3.5 vision | `pplx-decider` |
 | nimble, tev1, d3, clef(-flash), strands-decider | Ollama library | 2026-09→ | various | via Ollama |
+| d1:2b/3b, d1-omni:2b/600m | Ollama library (Liquid) | 2026-11→ | LFM3 | **MLX: Apple-silicon only** — the same weights run on NVIDIA boxes as llama.cpp GGUFs (`fetch.sh`/attach) |
+
+Ollama pull names use **colons** (`ollama pull d1:2b`, `ollama pull d1-omni:2b`) —
+the dash-style "d1-omni-2B" is the canned/fetch spelling and fails on
+`ollama pull` with a path-style error. On Windows and Linux hosts, the
+Ollama-runnable decision set is `nimble`, `tev1`, `d3`, `clef`/`clef-flash`
+(the Liquid d1 entries demand MLX, i.e. Apple silicon), and the Liquid models
+reach NVIDIA boxes as llama.cpp GGUFs through `fetch.sh` + attach.
 | granite-switch | IBM | 2026 | Granite | `granite-switch` |
 | hosted: d1.2 / d1.2-ultra / d1.3 / d1.3-ultra | Liquid AI | 2026-11→ | — | API |
 
