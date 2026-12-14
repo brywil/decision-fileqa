@@ -883,27 +883,38 @@ def backend_urls(explicit=None, include_registry=True):
     return out
 
 
-def _probe_systemone(base, model_id):
+def _probe_systemone(base, model_id, detail=False):
     """One minimal noul against /v1/systemone. True = decision-capable; False =
     endpoint absent or model refuses; "endpoint" = route exists, request was
-    schema-rejected (vLLM-style servers that still speak systemone)."""
+    schema-rejected (vLLM-style servers that still speak systemone). With
+    detail=True, returns (verdict, human text with the status/body that produced
+    it) so 'absent' stops meaning three different things."""
     r = _http_json(f"{base}/v1/systemone", timeout=15,
                    data={"model": model_id, "state": "backend probe",
                          "questions": {"probe": {"type": "noul",
                                                  "instructions": "Return the probability of true."}}})
+    def wrap(verdict, why):
+        return (verdict, why) if detail else verdict
     if r is None:
-        return None
+        return wrap(None, "connection failed / no response")
     if isinstance(r, dict) and "answers" in r:
-        return True
+        return wrap(True, f"HTTP 200, answered: {json.dumps(r['answers'])[:140]}")
     code = r.get("__error", 0) if isinstance(r, dict) else 0
+    body = str(r.get("__body", ""))[:200] if isinstance(r, dict) else ""
     if code in (404, 405):
-        return False
+        if model_id and "not found" in body.lower() and "model" in body.lower():
+            return wrap("endpoint", f"HTTP {code}: route exists but reports the model missing: {body!r}")
+        return wrap(False, f"HTTP {code}: no /v1/systemone route on this server")
     if code == 501:
-        return "endpoint"
+        return wrap("endpoint", f"HTTP 501 (llama.cpp 'not a decision model'): {body!r}")
     if code == 400:
-        body = str(r.get("__body", "")).lower()
-        return "endpoint" if ("json" in body or "question" in body or "model" in body) else False
-    return None
+        low = body.lower()
+        if any(w in low for w in ("json", "question", "model", "state", "option")):
+            return wrap("endpoint", f"HTTP 400 schema-style rejection (route exists): {body!r}")
+        return wrap(False, f"HTTP 400: {body!r}")
+    if code == 0:
+        return wrap(None, f"HTTP 200 but the body is not an answers envelope: {str(r)[:200]!r}")
+    return wrap(None, f"HTTP {code}: {body!r}")
 
 
 def discover_backend(base, timeout=4, probe_budget=6):

@@ -52,8 +52,12 @@ def main():
 
     any_backend = False
     for base in c.backend_urls([b for b in (args.backend or []) if b]):
-        print(f"\n== {base} ==")
         url = base.rstrip("/")
+        alive = get(url + "/api/version")[0] is not None or get(url + "/api/tags")[0] is not None \
+            or get(url + "/v1/models")[0] is not None
+        if not alive:
+            continue  # dead backends print nothing instead of a wall of 404s
+        print(f"\n== {base} ==")
         for path, note in (("/api/version", "ollama"), ("/api/tags", "ollama library"),
                            ("/v1/models", "openai-compatible")):
             with_proxy = get(url + path, bypass_proxy=False)
@@ -96,9 +100,10 @@ def main():
         except Exception as e:
             model_id = None
         if model_id:
-            verdict = c._probe_systemone(url, model_id)
+            verdict, why = c._probe_systemone(url, model_id, detail=True)
             print(f"  /v1/systemone (probe with {model_id}): "
-                  f"{'decision-capable' if verdict is True else ('route present, model refuses' if verdict == 'endpoint' else 'absent')}")
+                  f"{'decision-capable' if verdict is True else ('route present, model refuses' if verdict == 'endpoint' else 'ABSENT')}")
+            print(f"      detail: {why}")
         else:
             print("  /v1/systemone: not probed (no models listed)")
 
