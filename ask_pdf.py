@@ -29,7 +29,7 @@ RUNS:
 import argparse, subprocess, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODELS_DIR, SAMPLES_DIR,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
                         chat_question, control_ask, control_extract, control_render, encode_image,
                         import_pil, image_system_one, load_question_spec,
                         normalize_systemone_answers, resolve_selection,
@@ -141,7 +141,7 @@ def main():
     if args.list_models:
         print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
         resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"), verbose=True)
-        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        print("canned registry (fetch.sh): " + ", ".join(MODELS))
         return
     if not descs and attach_url is None:
         print("[models] nothing discoverable; falling back to the canned registry "

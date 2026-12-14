@@ -22,7 +22,7 @@ RUNS:
 import argparse, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODELS_DIR, SAMPLES_DIR,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
                         control_ask, load_question_spec, normalize_systemone_answers,
                         resolve_selection, run_pass, split_server_arg, system_one)
 
@@ -118,7 +118,7 @@ def main():
         print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
         resolve_selection("auto", list(args.backend or []), kinds=("decision-vision", "generative"),
                           verbose=True)
-        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        print("canned registry (fetch.sh): " + ", ".join(MODELS))
         return
 
     attach_name, attach_url = split_server_arg(args.server) if args.server else (None, None)

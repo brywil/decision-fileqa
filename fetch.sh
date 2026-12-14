@@ -27,6 +27,7 @@ fetch () { # repo, file...
 }
 
 fetch LiquidAI/d1-2B-GGUF                d1-2B-Q8_0.gguf mmproj-d1-2B-F16.gguf || true
+fetch LiquidAI/d1-Omni-2B-GGUF           d1-Omni-2B-Q8_0.gguf mmproj-d1-Omni-2B-F16.gguf || true
 fetch LiquidAI/d1-3B-GGUF               d1-3B-Q8_0.gguf mmproj-d1-3B-F16.gguf || true
 fetch LiquidAI/d1-omni-600M-GGUF        d1-omni-600M-F16.gguf mmproj-d1-omni-600M-F16.gguf || true
 fetch zaharinea/T-Decision-1-4B-SystemOne-GGUF T-Decision-1-4B-SystemOne-Q4_K_M.gguf mmproj-T-Decision-1-4B-BF16.gguf || true

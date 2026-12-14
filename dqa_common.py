@@ -57,6 +57,13 @@ MODELS = {
         # batch/ubatch are sized for the largest state this experiment sends
         # (pdf text at --max-chars 12000 is a few thousand tokens plus questions)
         ngl=99, ctx=16384, batch=16384, ubatch=16384, jinja=False),
+    "d1-omni-2B": dict(
+        repo="LiquidAI/d1-Omni-2B-GGUF", model="d1-Omni-2B-Q8_0.gguf", mmproj="mmproj-d1-Omni-2B-F16.gguf",
+        port=9836, decision_type="lfm3-d1-omni", kind="decision",
+        origin="Liquid AI (LFM3 generation, omni)", params="2.2B", released="2026-10-27",
+        # audio-capable sibling of d1-2B: text + images (+ audio, which this
+        # experiment does not exercise). Same one-ubatch serving as d1-2B.
+        ngl=99, ctx=16384, batch=16384, ubatch=16384, jinja=False),
     "d1-omni-600M": dict(
         repo="LiquidAI/d1-omni-600M-GGUF", model="d1-omni-600M-F16.gguf", mmproj="mmproj-d1-omni-600M-F16.gguf",
         port=9832, decision_type="lfm2-d1-omni", kind="decision",
@@ -81,7 +88,7 @@ MODELS = {
         origin="Google DeepMind via ggml-org", params="4.5B (effective)", released="2026-04",
         ngl=99, ctx=16384, batch=2048, ubatch=512, jinja=True),
 }
-DEFAULT_MODEL_ORDER = "d1-3B,d1-2B,d1-omni-600M,t-decision-1.4b,gemma4-e4b"
+DEFAULT_MODEL_ORDER = "d1-3B,d1-2B,d1-omni-2B,d1-omni-600M,t-decision-1.4b,gemma4-e4b"
 
 
 def get_llama_server(explicit=None):

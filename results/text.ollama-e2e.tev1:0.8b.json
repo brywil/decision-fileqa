@@ -1,0 +1,190 @@
+{
+  "task": "text.ollama-e2e",
+  "model": {
+    "name": "tev1:0.8b",
+    "kind": "decision",
+    "decision_type": "discovered@ollama:tev1:0.8b",
+    "repo": "discovered on http://127.0.0.1:11434",
+    "weights": "tev1:0.8b",
+    "mmproj": null,
+    "origin": "ollama backend",
+    "params": "0.8GB",
+    "released": null,
+    "discovered": true,
+    "backend": "ollama",
+    "vision": false
+  },
+  "env": {
+    "server_url": "http://127.0.0.1:11434",
+    "modalities": [
+      "decisions"
+    ],
+    "remote_model_id": "tev1:0.8b",
+    "weight_gb": null,
+    "load_seconds": null,
+    "attached_external": true,
+    "reused_live_server": true,
+    "discovered": true,
+    "backend": "ollama"
+  },
+  "request": {
+    "n_items": 2,
+    "question_sets_are_per_file": true,
+    "max_chars": 12000,
+    "questions_spec": null,
+    "files": [
+      "/home/bryan/decision-fileqa/samples/greenhouse-notes.md",
+      "/home/bryan/decision-fileqa/samples/changelog-1.4.2.txt"
+    ]
+  },
+  "answers": [
+    {
+      "file": "/home/bryan/decision-fileqa/samples/greenhouse-notes.md",
+      "answers": {
+        "topic": {
+          "type": "choice",
+          "answer": "greenhouse-gardening",
+          "confidence": 0.9994593397007101,
+          "probabilities": {
+            "greenhouse-gardening": 0.9995945047755326,
+            "software-changelog": 0.00028154671544422473,
+            "image-generation": 1.8837861593771832e-05,
+            "news-article": 0.00010511064742941854
+          },
+          "raw": {}
+        },
+        "mentions_seed": {
+          "type": "noul",
+          "answer": true,
+          "prob_true": 0.971602882784111,
+          "raw": {}
+        },
+        "mentions_version": {
+          "type": "noul",
+          "answer": false,
+          "prob_true": 0.00030123835852035463,
+          "raw": {}
+        },
+        "mentions_llm": {
+          "type": "noul",
+          "answer": false,
+          "prob_true": 0.016526890211024943,
+          "raw": {}
+        },
+        "formality": {
+          "type": "score",
+          "answer": 0.9987661745141436,
+          "confidence": 0.8398466035344729,
+          "probabilities": {
+            "0": 0.08069361097569161,
+            "1": 0.851495391909526,
+            "2": 0.056162208739729116,
+            "3": 0.011648788375053145
+          },
+          "legend": {
+            "0": "Very informal, personal notes",
+            "1": "Casual working notes for a household or lab",
+            "2": "Standard professional documentation",
+            "3": "Formal, legal or marketing prose"
+          },
+          "raw": {}
+        }
+      },
+      "ms": 43930.5,
+      "request_meta": {
+        "state_chars": 800,
+        "images": 0,
+        "control_reply": null,
+        "n_questions": 5
+      },
+      "matched": {
+        "topic": true,
+        "mentions_seed": true,
+        "mentions_version": true,
+        "mentions_llm": true,
+        "formality": true
+      }
+    },
+    {
+      "file": "/home/bryan/decision-fileqa/samples/changelog-1.4.2.txt",
+      "answers": {
+        "topic": {
+          "type": "choice",
+          "answer": "software-changelog",
+          "confidence": 0.9995301530733602,
+          "probabilities": {
+            "greenhouse-gardening": 0.00019943903587676292,
+            "software-changelog": 0.9996476148050202,
+            "image-generation": 9.206567359821309e-05,
+            "news-article": 6.088048550473599e-05
+          },
+          "raw": {}
+        },
+        "mentions_seed": {
+          "type": "noul",
+          "answer": false,
+          "prob_true": 0.009082329001433718,
+          "raw": {}
+        },
+        "mentions_version": {
+          "type": "noul",
+          "answer": true,
+          "prob_true": 0.9969225827538005,
+          "raw": {}
+        },
+        "mentions_llm": {
+          "type": "noul",
+          "answer": false,
+          "prob_true": 0.009628358264590344,
+          "raw": {}
+        },
+        "formality": {
+          "type": "score",
+          "answer": 1.7709771115930586,
+          "confidence": 0.4298612459505563,
+          "probabilities": {
+            "0": 0.0251664142804891,
+            "1": 0.3492479926672144,
+            "2": 0.4550276602310455,
+            "3": 0.17055793282125106
+          },
+          "legend": {
+            "0": "Very informal, personal notes",
+            "1": "Casual working notes for a household or lab",
+            "2": "Standard professional documentation",
+            "3": "Formal, legal or marketing prose"
+          },
+          "raw": {}
+        }
+      },
+      "ms": 77.9,
+      "request_meta": {
+        "state_chars": 714,
+        "images": 0,
+        "control_reply": null,
+        "n_questions": 5
+      },
+      "matched": {
+        "topic": true,
+        "mentions_seed": true,
+        "mentions_version": true,
+        "mentions_llm": true,
+        "formality": true
+      }
+    }
+  ],
+  "seconds": {
+    "total": 44.0,
+    "n_requests": 2,
+    "warmup_ms": 43930.4621219635,
+    "median_ms": 77.9,
+    "per_request_ms": [
+      43930.5,
+      77.9
+    ]
+  },
+  "usage": {
+    "input_tokens": 1817,
+    "output_tokens": 0
+  }
+}

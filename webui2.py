@@ -55,7 +55,7 @@ RUN:
     python webui2.py --host 0.0.0.0        # LAN + loopback
 """
 
-import argparse, base64, hashlib, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, xml.etree.ElementTree as ET, zipfile
+import argparse, base64, hashlib, re, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, xml.etree.ElementTree as ET, zipfile
 from email import policy as email_policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -94,6 +94,11 @@ DEFAULT_SETTINGS = {
     # validates the server's own metadata against the chosen model). None keeps
     # the registry-port machinery: llama-server started and managed by this app.
     "attach": None,
+    # backends: extra discovery URLs (comma or newline separated). Empty =
+    # defaults only ($DQA_BACKEND_URL, Ollama :11434, llama-server :8080,
+    # registry ports). Fill this in when Ollama runs on another box: e.g.
+    # "http://192.168.1.20:11434".
+    "backends": None,
     "pdf_mode": "text",
     "question": {"text": "Is this document an invoice or a bill?", "type": "noul",
                  "options": "", "levels": ""},
@@ -463,6 +468,17 @@ def save_settings(new):
                 raise ValueError(f"attach must be an http(s) URL of a running llama-server, got {a!r}")
             a = normalize_server_url(a)
         new["attach"] = a  # None = manage the llama-server here, as always
+    if "backends" in new:
+        b = new["backends"]
+        if b is None or not str(b).strip():
+            new["backends"] = None
+        else:
+            parts = [u.strip() for u in re.split(r"[,;\s]+", str(b)) if u.strip()]
+            bad = [u for u in parts if urllib.parse.urlparse(normalize_server_url(u)).scheme
+                   not in ("http", "https")]
+            if bad:
+                raise ValueError(f"backends: not http(s) URLs: {bad}")
+            new["backends"] = ", ".join(normalize_server_url(u) for u in parts) or None
     q = new.get("question")
     if q is not None:
         if not isinstance(q, dict):
@@ -637,7 +653,10 @@ def discovered_models(max_age=120.0):
         if time.time() - _DISCO["at"] < max_age:
             return _DISCO["models"]
         try:
-            _DISCO["models"] = discover_all(include_registry=True)
+            extra = [u.strip() for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or "") if u.strip()]
+            from dqa_common import normalize_server_url
+            _DISCO["models"] = discover_all([normalize_server_url(u) for u in extra],
+                                            include_registry=True)
         except Exception as e:
             print(f"[webui2] discovery failed: {e.__class__.__name__}: {e}")
         _DISCO["at"] = time.time()
@@ -921,6 +940,7 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
   <h1>decision-fileqa · webui2</h1>
   <span class="chip" id="st-resident">no model resident</span>
   <span class="chip">MemAvail <b id="st-mem">–</b></span>
+  <span class="chip" id="st-disco" title="model ids discovered on reachable backends (Ollama :11434, llama-server :8080, this app's registry)">no backends discovered</span>
   <span class="spacer"></span>
   <button class="ghost" id="cfgbtn" title="API endpoint, model, question">⚙ Settings</button>
   <button class="ghost" id="stopbtn" title="Stop the resident llama-server to free unified memory">Free memory</button>
@@ -968,6 +988,9 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
   <label style="margin-top:12px">Backend llama-server (attach; optional)</label>
   <input type="text" id="s-attach" placeholder="http://gpu-box:8080  -- empty = managed here">
   <div class="tiny" style="margin-top:4px">point /api/process at an already-running llama-server instead of starting one, for environments where llama-server can't be managed locally. The model above must match the server's weights; nothing is started or stopped here while this is set</div>
+  <label style="margin-top:12px">Discovery backends (optional, comma-separated)</label>
+  <input type="text" id="s-backends" placeholder="http://192.168.1.20:11434, http://gpu-box:8080">
+  <div class="tiny" style="margin-top:4px">extra /v1/systemone backends to auto-discover models from (Ollama on another box, llama-servers anywhere); empty = defaults only (local Ollama :11434, :8080, registry)</div>
   <label>Model</label>
   <select id="s-model"></select>
   <label>Question</label>
@@ -1022,6 +1045,11 @@ async function pollStatus(){
     $("st-resident").textContent = s.resident ? ((s.settings && s.settings.attach) ? "attached: " + s.resident : "resident: " + s.resident)
                                               : ((s.settings && s.settings.attach) ? "backend attached: " + s.settings.attach : "no model resident");
     selfEndpoint = s.self_endpoint || ""; localIps = s.local_ips || []; selfPort = s.port;
+    const dd = s.discovered || [];
+    const chips = dd.slice(0, 4).map(function(d){
+        return esc(d.id) + (d.vision ? "👁" : "") + (d.kind === "decision" ? " ·D" : "") + " @" + (d.base||"").replace("http://127.0.0.1:", ":");
+    });
+    $("st-disco").textContent = dd.length ? ("discovered: " + chips.join(", ") + (dd.length > 4 ? " +" + (dd.length - 4) : "")) : "no backends discovered — is Ollama running? (ollama serve, then ollama pull d3:2b)";
     if(!settings){ settings = s.settings; renderConfig(); fillModal(lastDisco); }
   }catch(e){}
 }
@@ -1054,6 +1082,7 @@ function fillModal(disco){
   if(!settings) return;
   $("s-endpoint").value = settings.endpoint || "";
   $("s-attach").value = settings.attach || "";
+  $("s-backends").value = settings.backends || "";
   let ids = Object.keys(MODELS);
   (disco||[]).forEach(function(d){ if(ids.indexOf(d.id)<0) ids.push(d.id); });
   $("s-model").innerHTML = ids.map(function(n){
@@ -1079,6 +1108,7 @@ $("s-save").onclick = async ()=>{
   $("s-msg").textContent = "saving…"; $("s-msg").style.color = "";
   const body = { endpoint:$("s-endpoint").value.trim(), model:$("s-model").value,
     attach:$("s-attach").value.trim() || null,
+    backends:$("s-backends").value.trim() || null,
     pdf_mode:$("s-pdfmode").value,
     question:{ text:$("s-qtext").value.trim(),
                type:$("s-qtype").value,

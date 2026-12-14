@@ -159,7 +159,7 @@ def main():
     if args.list_models:
         print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
         resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"), verbose=True)
-        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        print("canned registry (fetch.sh): " + ", ".join(MODELS))
         return
     if not descs and attach_url is None:
         print("[models] nothing discoverable; falling back to the canned registry "

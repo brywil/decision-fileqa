@@ -77,6 +77,7 @@ always resolve, with or without a running backend:
 |---|---|---|---|---|
 | `d1-3B` | LiquidAI/d1-3B-GGUF `Q8_0` + mmproj `F16` (3.5 GB) | `lfm2-d1` | 9831 | Oct-2026 open release |
 | `d1-2B` | LiquidAI/d1-2B-GGUF `Q8_0` + mmproj `F16` (2.2 GB) | `lfm3-d1` | 9835 | LFM3 generation, ~2-4x faster than 3B |
+| `d1-omni-2B` | LiquidAI/d1-Omni-2B-GGUF `Q8_0` + mmproj `F16` (2.4 GB) | `lfm3-d1-omni` | 9836 | audio-capable sibling of d1-2B (text+images here; audio untested) |
 | `d1-omni-600M` | LiquidAI/d1-omni-600M-GGUF `F16` (0.7 GB) | `lfm2-d1-omni` | 9832 | text answers strong, images uncalibrated |
 | `t-decision-1.4b` | zaharinea/T-Decision-1-4B-SystemOne-GGUF `Q4_K_M` + mmproj `BF16` (4.5 GB) | `pplx-decider` | 9833 | T-Bank family (Qwen3.5 vision) |
 | `gemma4-e4b` | ggml-org/gemma-4-E4B-it-GGUF `Q8_0` + mmproj `BF16` (8.5 GB) | — (generative control) | 9834 | same questions as strict JSON |
