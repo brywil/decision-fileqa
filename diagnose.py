@@ -57,6 +57,7 @@ def main():
             or get(url + "/v1/models")[0] is not None
         if not alive:
             continue  # dead backends print nothing instead of a wall of 404s
+        any_backend = True
         print(f"\n== {base} ==")
         for path, note in (("/api/version", "ollama"), ("/api/tags", "ollama library"),
                            ("/v1/models", "openai-compatible")):
