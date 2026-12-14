@@ -1,0 +1,8 @@
+{
+  "has_lettering": {"type": "noul", "instructions": "Does the image contain any lettering or written text?"},
+  "subject": {"type": "choice", "instructions": "What is the main subject?",
+              "criteria": {"people": "One or more people", "object": "A crafted object or screen",
+                           "scenery": "Landscape or outdoor scene"}},
+  "warmth": {"type": "score", "instructions": "How warm is the color palette?",
+             "criteria": ["Cold, blue-dominant", "Mixed", "Warm, yellow/red-dominant"]}
+}

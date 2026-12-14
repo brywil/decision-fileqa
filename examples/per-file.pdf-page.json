@@ -1,0 +1,15 @@
+{
+  "default": {
+    "questions": {
+      "is_invoice": {"type": "noul", "instructions": "Is this document an invoice or bill?"},
+      "has_amounts": {"type": "noul", "instructions": "Are money amounts printed on it?"}
+    }
+  },
+  "doc_invoice.ps-1.jpg": {
+    "questions": {
+      "is_invoice": {"type": "noul", "instructions": "Is this document an invoice or bill?"},
+      "has_amounts": {"type": "noul", "instructions": "Are money amounts printed on it?"}
+    },
+    "expected": {"is_invoice": true, "has_amounts": true}
+  }
+}

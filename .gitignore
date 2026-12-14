@@ -1,0 +1,26 @@
+# python
+__pycache__/
+*.pyc
+.venv*/
+venv/
+
+# downloaded models (fetch.sh defaults outside the repo; keep any in-repo copy untracked)
+models/
+*.gguf
+
+# web UI data dirs: uploads and per-page state are local by design, never sources
+webui/uploads/
+webui/pages/
+webui/index.json
+webui2/uploads/
+webui2/pages/
+webui2/settings.json
+
+# runtime records: raw per-request streams and session rows (findings live in
+# RESULTS.md and the per-task sidecars you choose to commit)
+results/serve-*.log
+results/webui.jsonl
+results/webui2.jsonl
+
+# regenerable transcripts
+*.log
