@@ -65,7 +65,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
-                        discover_all, encode_image, free_gb, image_system_one, import_pil,
+                        discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil,
                         normalize_server_url, remote_spec, system_one,
                         normalize_server_url, system_one,
                         normalize_server_url, system_one,
@@ -389,7 +389,30 @@ def ensure_server(model_name):
         if (RESIDENT["model"] == model_name and RESIDENT["attach"] == attach
                 and RESIDENT["srv"] and RESIDENT["srv"]._ready()):
             return RESIDENT["srv"], True
-        srv = Server(model_name, MODELS_DIR, server_url=normalize_server_url(attach))
+        try:
+            srv = Server(model_name, MODELS_DIR, server_url=normalize_server_url(attach))
+        except SystemExit as e:
+            # the classic --server-vs-ollama tangle: attach URL speaks like a
+            # multi-model backend (no llama.cpp architecture metadata, or a
+            # family mismatch with the canned default). Steer to a decision
+            # model actually discovered there, persisted, and say so.
+            base = normalize_server_url(attach)
+            pool = [d for d in discovered_models()
+                    if d["base"] == base and d["kind"] == "decision"]
+            vision_first = sorted(pool, key=lambda d: not d.get("vision"))
+            if not vision_first:
+                raise RuntimeError(f"{str(e)}\n    and no decision-capable model was discovered on "
+                                   f"{base}: pull one (ollama pull d3:2b / tev1 / nimble / clef-flash)")
+            d = vision_first[0]
+            try:
+                save_settings({"model": d["id"]})
+            except Exception:
+                pass
+            srv = DiscoveredModel(d["id"], d)
+            RESIDENT.update(model=d["id"], srv=srv, attach=attach)
+            print(f"[webui2] attachanswered: {attach} does not serve {model_name!r}; "
+                  f"steered to discovered {d['id']} (decision{'+vision' if d.get('vision') else ''})")
+            return srv, True
         RESIDENT.update(model=model_name, srv=srv, attach=attach)
         print(f"[webui2] attached {model_name} -> {attach}")
         return srv, True
@@ -545,14 +568,15 @@ def process_multipart(fields, files, via):
                                            image_max_side=1024)
     if state is None and not urls:
         raise ValueError("content resolved to an empty state")
+    t0 = time.time()
+    srv, reused = ensure_server(model_name)
+    model_name = getattr(srv, "loaded_id", model_name)
+    spec = srv.spec  # the behavioral spec of whatever answered (canned or discovered)
     if urls and state is not None and spec.get("img_one_question_per_request"):
         raise ValueError(f"{model_name} + mixed text/image state is untested in this build; "
                          "use text-only or image-only content for this model.")
 
-    out = {"model": model_name, "kind": spec["kind"], "via": via, "reused": None}
-    t0 = time.time()
-    srv, reused = ensure_server(model_name)
-    out["reused"] = reused
+    out = {"model": model_name, "kind": spec["kind"], "via": via, "reused": reused}
     base = srv.base
 
     if spec["kind"] == "decision":
@@ -1336,6 +1360,17 @@ def main():
                 new["model"] = model_override
             # persisted on purpose: the UI's own Save overwrites it from then on,
             # and a deliberate CLI choice should not evaporate at first reload
+            be = discover_backend(new["attach"])
+            if model_override is None and be and be.get("models"):
+                dec = [d for d in be["models"] if d["kind"] == "decision"]
+                if dec and SETTINGS.get("model") not in [d["id"] for d in be["models"]]:
+                    steering = sorted(dec, key=lambda d: not d.get("vision"))[0]
+                    new["model"] = steering["id"]
+                    # the canned default (d1-3B) is not served there; the ollama
+                    # library model ids differ from the canned registry names
+                    print(f"[webui2] --server: {be['server']} backend serves "
+                          f"{', '.join(d['id'] + ('*decision' if d['kind'] == 'decision' else '') for d in be['models'][:6])}; "
+                          f"model steered to {new['model']} (decision-capable, saved in settings)")
             save_settings(new)
             print(f"[webui2] --server: backend {new['attach']}"
                   + (f", model {new['model']}" if model_override else "")

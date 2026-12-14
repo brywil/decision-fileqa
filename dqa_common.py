@@ -646,11 +646,18 @@ def _post_json(url, body, timeout, what):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        detail = ""
         try:
-            detail = json.loads(e.read().decode()).get("error", {}).get("message", "")
+            raw = e.read().decode(errors="replace")
+            detail = ""
+            try:
+                parsed = json.loads(raw).get("error", "")
+                detail = parsed.get("message", "") if isinstance(parsed, dict) else parsed
+            except Exception:
+                detail = ""
+            if not detail and raw:
+                detail = raw[:200].strip()
         except Exception:
-            pass
+            detail = f"(body unreadable: {e.__class__.__name__})"
         raise RuntimeError(f"{what} returned {e.code}: {detail or '(no detail; see results/serve-*.log)'}")
 
 
@@ -822,7 +829,18 @@ def image_system_one(srv, urls, questions):
 
     Models flagged img_one_question_per_request (pplx-decider, because of the
     n_tokens_shared assert) get one request per question, usage summed; lfm2
-    models answer every question in one request as trained."""
+    models answer every question in one request as trained.
+
+    Image encoding differs by backend, verified live: llama.cpp takes
+    data:image/jpeg;base64 URLs on systemone and chat completions; Ollama's
+    systemone wants BARE base64 (its own clef example shows base64 strings)
+    and 400s on data URLs — the payload is shaped per backend."""
+    def shape(url):
+        if isinstance(getattr(srv, "desc", None), dict) \
+           and srv.desc.get("server") == "ollama":
+            return url.split(",", 1)[1] if url.startswith("data:") else url
+        return url
+    urls = [shape(u) for u in urls]
     if len(questions) > 1 and srv.spec.get("img_one_question_per_request"):
         raw, usage = {}, {"input_tokens": 0, "output_tokens": 0}
         for qname, q in questions.items():
@@ -861,9 +879,18 @@ def _http_json(url, timeout=4, data=None):
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
-            return {"__error": e.code, "__body": (e.read().decode() or "")[:300]}
+            raw = e.read().decode(errors="replace")
+            try:
+                detail = json.loads(raw).get("error", "")
+                if isinstance(detail, dict):
+                    detail = json.dumps(detail)
+            except Exception:
+                detail = ""
+            if not detail:
+                detail = raw[:200].strip()
         except Exception:
-            return {"__error": e.code}
+            detail = f"(body unreadable: {e.__class__.__name__})"
+        return {"__error": e.code, "__body": (detail or "")[:400]}
     except Exception:
         return None
 
@@ -1059,6 +1086,55 @@ class DiscoveredModel:
 
     def __repr__(self):
         return f"<DiscoveredModel {self.name} @ {self.base}>"
+
+
+def probe_backends(urls=None, include_registry=True):
+    """Structured self-diagnostics for the web UI's settings modal. For every
+    candidate backend (probed fresh, no TTL — this is the answer to 'why is my
+    server not showing'): reachability, the discovery surface used, the
+    discovered models, and the /v1/systemone verdict with its verbatim detail.
+    Nothing here raises; whatever the backend says, the UI shows."""
+    out = []
+    for base in backend_urls(urls, include_registry=include_registry):
+        base = normalize_server_url(base)
+        row = {"base": base, "reachable": False, "server": None, "models": [],
+               "systemone": None, "detail": "no /api/tags and no /v1/models data "
+               "(wrong port, down, or a server that answers 404 for both)"}
+        tags = _http_json(f"{base}/api/tags", timeout=4)
+        v1 = _http_json(f"{base}/v1/models", timeout=4)
+        if isinstance(tags, dict) and tags.get("models"):
+            row["reachable"], row["server"] = True, "ollama"
+            for m in tags["models"][:20]:
+                mid = m.get("name") or m.get("model") or ""
+                show = _http_json(f"{base}/api/show", timeout=4, data={"model": mid}) or {}
+                caps = show.get("capabilities") or []
+                row["models"].append({"id": mid,
+                                      "kind": "decision" if "decision" in caps else "generative",
+                                      "vision": "vision" in caps, "capabilities": caps})
+        elif isinstance(v1, dict) and v1.get("data"):
+            arch = any(isinstance(m, dict) and m.get("architecture") for m in v1["data"])
+            row["reachable"], row["server"] = True, ("llamacpp" if arch else "openai")
+            probes = 0
+            for m in v1["data"][:12]:
+                if not isinstance(m, dict) or not m.get("id"):
+                    continue
+                meta = m.get("architecture") or {}
+                out_m = meta.get("output_modalities") or []
+                in_m = meta.get("input_modalities") or []
+                kind = "decision" if "decisions" in out_m else "generative"
+                if not arch and row["models"] and probes < 4:
+                    probes += 1
+                    _one = _probe_systemone(base, m["id"])
+                    kind = "decision" if _one is True else kind
+                row["models"].append({"id": m["id"], "kind": kind,
+                                      "vision": "image" in in_m, "capabilities": out_m or in_m})
+        if row["reachable"] and row["models"]:
+            model_id = next((m["id"] for m in row["models"] if m["kind"] == "decision"),
+                            row["models"][0]["id"])
+            verdict, why = _probe_systemone(base, model_id, detail=True)
+            row["systemone"], row["detail"] = verdict, why
+        out.append(row)
+    return out
 
 
 def resolve_selection(models_arg, backend_args=None, kinds=("decision", "generative"),
