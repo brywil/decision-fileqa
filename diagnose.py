@@ -45,6 +45,13 @@ def main():
     args = ap.parse_args()
 
     print("== environment ==")
+    try:
+        import PIL
+        from PIL import Image
+        print(f"pillow: installed {Image.__module__ and PIL.__version__}")
+    except Exception:
+        print("pillow: MISSING — image questions and PDF page rendering will error. "
+              "Install:  py -m pip install pillow")
     proxies = {k: os.environ[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                                           "http_proxy", "https_proxy", "all_proxy") if os.environ.get(k)}
     print("proxy env:", proxies or "none set")

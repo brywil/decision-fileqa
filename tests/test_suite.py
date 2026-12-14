@@ -157,6 +157,30 @@ def image_payloads_are_shaped_per_backend():
 
 
 @test
+def missing_pillow_raises_catchable_runtimeerror():
+    # a missing dependency must surface as a catchable, actionable error at
+    # request time (json error), never as a thread-killing SystemExit
+    import sys
+    saved = dict(sys.modules)
+    sys.modules["PIL"] = None   # a None entry forces "import of PIL halted"
+    sys.modules.pop("PIL.Image", None)
+    try:
+        try:
+            c.import_pil()
+            raise AssertionError("import_pil succeeded without PIL")
+        except RuntimeError as e:
+            assert "pip install pillow" in str(e)
+        except SystemExit as e:
+            raise AssertionError(f"SystemExit leaks into the request path: {e}")
+    finally:
+        for name in ("PIL", "PIL.Image"):
+            sys.modules.pop(name, None)
+        for name, mod in saved.items():
+            if name in ("PIL", "PIL.Image"):
+                sys.modules[name] = mod
+
+
+@test
 def probe_verdict_map_distinguishes_absent_from_refused(monkey=("x",)):
     responses = {
         "404-route": {"__error": 404, "__body": "404 page not found"},

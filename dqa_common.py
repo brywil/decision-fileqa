@@ -477,11 +477,26 @@ def encode_image(img, max_side, quality=88):
 
 
 def import_pil():
+    """Runtime dependency gate. Raises RuntimeError (not SystemExit) so request
+    handlers catch it and answer the browser with the fix instead of leaving a
+    dead thread and a hung request. Startup callers use pillow_available() to
+    print a dependency banner instead of exiting."""
     try:
         from PIL import Image
     except ImportError:
-        raise SystemExit("this script needs Pillow (pip install pillow)")
+        raise RuntimeError(
+            "Pillow is not installed for this Python. Image questions and PDF "
+            "page rendering need it. Install with:  py -m pip install pillow   "
+            "(or: pip install pillow)")
     return Image
+
+
+def pillow_available():
+    try:
+        from PIL import Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 # --- the two API faces ----------------------------------------------------------

@@ -66,7 +66,7 @@ sys.path.insert(0, str(REPO))
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
                         discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil, backend_image_urls, 
-                        normalize_server_url, probe_backends, remote_spec, system_one,
+                        normalize_server_url, pillow_available, probe_backends, remote_spec, system_one,
                         normalize_server_url, system_one,
                         normalize_systemone_answers, sanitize_question, system_one)
 from webui import build_question_set  # shared question validator
@@ -1555,6 +1555,11 @@ def main():
     except (AttributeError, ValueError):
         pass
 
+    if not pillow_available():
+        print("[webui2] DEPENDENCY MISSING: Pillow. Text-only questions work, but image "
+              "uploads and PDF page rendering will answer with an error until you install it:")
+        print("[webui2]     py -m pip install pillow")
+        print("[webui2] (restart this app afterwards; nothing else is needed)")
     import atexit
     atexit.register(stop_all)
     adopt_live_server()
