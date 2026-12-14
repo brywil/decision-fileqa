@@ -456,6 +456,28 @@ def load_settings():
             print(f"[webui2] settings ignored ({e.__class__.__name__}); using defaults")
     if not SETTINGS.get("endpoint"):
         SETTINGS["endpoint"] = SELF_ENDPOINT or "http://127.0.0.1:9856/api/process"
+    else:
+        # a persisted endpoint can silently outlive its own bind: launched
+        # --host 0.0.0.0 once (endpoint recorded as a LAN IP), now bound
+        # loopback-only on another port -> the browser's Submit POSTs to an
+        # address that refuses connections and dies with "failed to fetch".
+        # Self-shaped endpoints (this app's own path pattern on any local
+        # address) are re-anchored to the current bind; genuine remote
+        # endpoints are left exactly as saved.
+        u = urllib.parse.urlparse(str(SETTINGS["endpoint"]))
+        if (u.path or "/").rstrip("/") == "/api/process":
+            from dqa_common import normalize_server_url
+            try:
+                resolved = socket.getaddrinfo(u.hostname, None)
+                uhost = {h[4][0] for h in resolved}
+            except Exception:
+                uhost = set()
+            local = {a for a in local_addresses() if a not in ("localhost",)} | {"127.0.0.1", "localhost"}
+            if (uhost & local) or u.hostname in ("localhost", "127.0.0.1"):
+                if str(SETTINGS["endpoint"]) != SELF_ENDPOINT:
+                    print(f"[webui2] endpoint re-anchored from '{SETTINGS['endpoint']}' "
+                          f"to '{SELF_ENDPOINT}' (stale self-bind from a previous run)")
+                    SETTINGS["endpoint"] = SELF_ENDPOINT
 
 
 def validate_question_fields(q):
@@ -1336,7 +1358,9 @@ $("submitbtn").onclick = async ()=>{
     if(d.ok===false && d.error) err(d.error);
     else render(d,(performance.now()-t0)/1000);
   }catch(e){
-    err(String(e.name==="TimeoutError" ? "timed out" : e));
+    const msg = String(e.name==="TimeoutError" ? "timed out" : e);
+    err(msg + " — POST target: " + (settings.endpoint||"") +
+        " unreachable from this browser. Settings → API endpoint should be this app's own /api/process (default) or a reachable relay URL; and reload the page if the app was rebound.");
   }finally{ asking(false); pollStatus(); }
 };
 function asking(on,msg){ $("busymsg").textContent=msg||"Submitting…"; $("busy").style.display=on?"flex":"none";
