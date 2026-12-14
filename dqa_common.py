@@ -30,6 +30,14 @@ append-only JSONL line per (task, model, file) one sidecar per run: request, loa
 """
 
 import atexit, base64, contextlib, fnmatch, io, json, os, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
+
+# Backend traffic is local-network by design (Ollama/llama-server on this box or
+# the LAN), yet urllib honors HTTP(S)_PROXY environment variables — and on
+# Windows a corporate or system proxy would happily intercept and break every
+# 127.0.0.1/LAN probe while curl.exe (which ignores those env vars by default)
+# keeps working "fine". Install a no-proxy opener for this process so all
+# backend probes and decisions are direct connections.
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -744,9 +752,17 @@ def control_extract(questions, reply_text, usage):
 
 
 # --- results sidecars ---------------------------------------------------------
+def _slug(text):
+    """Sidecar file names must survive NTFS/Windows checkouts: model ids carry
+    ollama tags (d1-omni:2b) and user tags are free-form, so everything that is
+    a Windows-reserved character or whitespace becomes an underscore. The true
+    id stays in the sidecar's model card; only the file name is transliterated."""
+    return re.sub(r'[\\/:*?"<>|]+', "_", str(text)).strip().replace(" ", "_") or "unnamed"
+
+
 def result_path(task, model):
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
-    return RESULT_DIR / f"{task}.{model}.json"
+    return RESULT_DIR / f"{_slug(task)}.{_slug(model)}.json"
 
 
 def normalize_systemone_answers(raw):

@@ -58,13 +58,17 @@ def answer_cell(a):
 
 
 def load():
-    by_task = {}
+    by_task, display = {}, {}
     for p in sorted(RESULT_DIR.glob("*.json")):
         if p.name == "runs.jsonl":
             continue
-        task, model = p.stem.split(".", 1)  # model names never contain "."
+        task, model = p.stem.split(".", 1)  # sidecar file names are slugged
+        # (_slug in dqa_common); the card carries the model's real id, which is
+        # what the tables should display
         by_task.setdefault(task, {})[model] = json.loads(p.read_text())
-    return by_task
+        card_id = (by_task[task][model].get("model") or {}).get("name", model)
+        display[(task, model)] = card_id
+    return by_task, display
 
 
 def ordered(names):
@@ -75,14 +79,17 @@ def ordered(names):
 def main():
     if not RESULT_DIR.exists() or not any(RESULT_DIR.glob("*.json")):
         raise SystemExit(f"no result sidecars under {RESULT_DIR}; run ask_image/ask_pdf/ask_text first")
-    by_task = load()
+    if not RESULT_DIR.exists() or not any(RESULT_DIR.glob("*.json")):
+        raise SystemExit(f"no result sidecars under {RESULT_DIR}; run ask_image/ask_pdf/ask_text first")
+    by_task, display = load()
     lines = ["# decision-fileqa results", "",
              "Rebuilt from results/ sidecars. Ground-truth marks (✓/✗) only exist for",
              "bundled samples. `*0.87` = choice confidence, `(0.63)` = P(yes); the",
              "control has no probabilities and prints bare answers.", ""]
     for task, per_model in sorted(by_task.items()):
-        names = ordered(list(per_model))
-        first = per_model[names[0]]["answers"]
+        names = [display.get((task, m), m) for m in ordered(list(per_model))]
+        lookup = {display.get((task, m), m): m for m in ordered(list(per_model))}
+        first = per_model[lookup[names[0]]]["answers"]
         # One row per (file, question): answers are per-file dicts, questions are
         # intersected across models only loosely -- rows follow the reference
         # model's keys, and a model missing a question prints "-".
@@ -97,7 +104,7 @@ def main():
             for qname, a in ref_entry["answers"].items():
                 cells = []
                 for m in names:
-                    entry = next((e for e in per_model[m]["answers"] if e["file"] == ref), None)
+                    entry = next((e for e in per_model[lookup[m]]["answers"] if e["file"] == ref), None)
                     a2 = (entry or {}).get("answers", {}).get(qname)
                     mark = ""
                     if entry and entry.get("matched") and qname in entry["matched"]:
@@ -111,15 +118,15 @@ def main():
                   "| model | requests | warm median | first call | output tokens |",
                   "|---|---:|---:|---:|---:|"]
         for m in names:
-            s = per_model[m]["seconds"]
-            u = per_model[m].get("usage") or {}
+            s = per_model[lookup[m]]["seconds"]
+            u = per_model[lookup[m]].get("usage") or {}
             out_tok = u.get("completion_tokens", u.get("output_tokens", "-"))
             warm = s.get('median_ms'); first = s.get('warmup_ms')
             warm = f"{warm:.0f} ms" if warm else "-"
             first = f"{first:.0f} ms" if first else "-"
             lines.append(f"| {m} | {s['n_requests']} | {warm} | {first} | {out_tok} |")
         errors = [(m, e["file"], e["answers"].get("error", "")) for m in names
-                  for e in per_model[m]["answers"]
+                  for e in per_model[lookup[m]]["answers"]
                   if isinstance(e.get("answers"), dict) and e["answers"].get("error")]
         if errors:
             lines += ["", "**failed items**: " + "; ".join(
