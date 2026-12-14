@@ -1449,6 +1449,29 @@ def main():
     import atexit
     atexit.register(stop_all)
     adopt_live_server()
+
+    # the boot banner answers "why does the UI see nothing?" before the user
+    # has to open anything: every candidate backend probed, verdict attached
+    prows = backend_probe_rows()
+    if prows:
+        for row in prows:
+            state = (row["server"] + ", " + str(len(row["models"])) + " model(s)") if row["reachable"] \
+                else "unreachable"
+            decision_ids = [m["id"] for m in row["models"] if m["kind"] == "decision"]
+            print(f"[webui2] backend {row['base']}: {state}"
+                  + (f" (decision-capable) models: " + ", ".join(
+                      m["id"] + " [" + m["kind"] + "]" for m in row["models"][:6])
+                     if row["reachable"] and row["models"] else "")
+                  + (f"  /v1/systemone: {row['systemone']} "
+                     f"({(row.get('detail') or '')[:80]})" if row["reachable"] and row["models"] else ""))
+            if row["reachable"] and not decision_ids:
+                print("[webui2]   ^ reachable, but no decision-capable models there; pull one "
+                      "(ollama pull d3:2b / tev1 / nimble / clef-flash) - Liquid d1 entries on "
+                      "Ollama are MLX/Apple-silicon only; on NVIDIA/Windows hosts the same "
+                      "weights run via llama.cpp GGUFs (fetch.sh + this attach flow)")
+    else:
+        print("[webui2] no backend candidates reachable - 'no backends discovered' is then "
+              "accurate; check the URL/port, or set 'Discovery backends' in the settings")
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     urls = " · ".join(f"http://{a}:{args.port}" for a in
@@ -1464,4 +1487,19 @@ def main():
 MODELS_DIR = DEFAULT_MODELS_DIR
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except SystemExit:
+        raise  # argparse/usage errors print themselves; just make them loud
+    except Exception:
+        # Windows consoles close on the traceback, which turns "fails silently"
+        # into a mode of operation; pause so the reason is readable
+        import traceback
+        traceback.print_exc()
+        try:
+            input("\n[webui2] press Enter to close")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        sys.exit(1)
