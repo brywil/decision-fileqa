@@ -844,6 +844,17 @@ def decision_state_for_images():
     return ""
 
 
+def backend_image_urls(srv, urls):
+    """Image payload shaping per backend, verified live: llama.cpp takes
+    data:image/jpeg;base64 URLs on systemone and chat completions; Ollama's
+    systemone wants BARE base64 (its clef example shows base64 strings) and
+    400s on data URLs ('illegal base64 data'). chat/completions on BOTH take
+    data URLs, so this shaping is for the systemone path only."""
+    ollama = isinstance(getattr(srv, "desc", None), dict) \
+        and srv.desc.get("server") == "ollama"
+    return [u.split(",", 1)[1] if (ollama and u.startswith("data:")) else u for u in urls]
+
+
 def image_system_one(srv, urls, questions):
     """POST /v1/systemone over image(s), normalizing answers. Raises as-is; the
     pass runner records per-item failures. Returns (normalized answers, usage).
@@ -856,12 +867,7 @@ def image_system_one(srv, urls, questions):
     data:image/jpeg;base64 URLs on systemone and chat completions; Ollama's
     systemone wants BARE base64 (its own clef example shows base64 strings)
     and 400s on data URLs — the payload is shaped per backend."""
-    def shape(url):
-        if isinstance(getattr(srv, "desc", None), dict) \
-           and srv.desc.get("server") == "ollama":
-            return url.split(",", 1)[1] if url.startswith("data:") else url
-        return url
-    urls = [shape(u) for u in urls]
+    urls = backend_image_urls(srv, urls)
     if len(questions) > 1 and srv.spec.get("img_one_question_per_request"):
         raw, usage = {}, {"input_tokens": 0, "output_tokens": 0}
         for qname, q in questions.items():

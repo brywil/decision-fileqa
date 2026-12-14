@@ -65,7 +65,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
-                        discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil,
+                        discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil, backend_image_urls, 
                         normalize_server_url, probe_backends, remote_spec, system_one,
                         normalize_server_url, system_one,
                         normalize_systemone_answers, sanitize_question, system_one)
@@ -368,8 +368,8 @@ def ensure_server(model_name):
         # local is involved beyond building the handle
         d = next((d for d in discovered_models() if d["id"] == model_name), None)
         if d is None:
-            discovered_models()
-            d = next((d for d in _DISCO["models"] if d["id"] == model_name), None)
+            time.sleep(0.2)  # the background refresher may be mid-sweep
+            d = next((d for d in discovered_models() if d["id"] == model_name), None)
         if d is None:
             raise RuntimeError(f"unknown model {model_name!r}: not in the registry and not on any "
                                "reachable backend (see /api/status 'discovered')")
@@ -472,7 +472,10 @@ def save_settings(new):
         if k not in DEFAULT_SETTINGS:
             raise ValueError(f"unknown setting {k!r}")
     if "model" in new and new["model"] not in model_choices():
-        raise ValueError(f"unknown model {new['model']!r}; known: {', '.join(model_choices())}")
+        backend_probe_rows_blocking()  # one on-demand sweep: ollama ids are
+        # never in the cold cache, and --server steering legitimately names one
+        if new["model"] not in model_choices():
+            raise ValueError(f"unknown model {new['model']!r}; known: {', '.join(model_choices())}")
     if "endpoint" in new and new["endpoint"]:
         ep = str(new["endpoint"]).strip()
         u = urllib.parse.urlparse(ep)
@@ -584,7 +587,9 @@ def process_multipart(fields, files, via):
             mid = srv.loaded_id
         if urls and state:
             def call():
-                env = system_one(base, state, urls, qset, model=mid)
+                # shaped here too: the mixed text+photo path sends to ollama
+                # in its bare-base64 form (llama.cpp keeps its data URLs)
+                env = system_one(base, state, backend_image_urls(srv, urls), qset, model=mid)
                 return normalize_systemone_answers(env["answers"]), env.get("usage") or {}
         elif urls:
             def call():
@@ -667,28 +672,74 @@ _DISCO = {"at": 0.0, "models": []}
 
 _PROBE = {"at": 0.0, "rows": []}
 
+_SWEEP_LOCK = threading.Lock()
+BOOT_AT = 0.0
+BOOT_AT = 0.0
 
-def backend_probe_rows(max_age=30.0):
-    """Fresh-enough backend diagnostics for the settings modal: the answer to
-    "why is my server not showing", rendered in the UI itself, probed fresh
-    (short TTL) whenever the modal is opened."""
+
+def backend_probe_rows(max_age=30.0, block=False):
+    """Backend diagnostics for the settings modal. The sweep takes seconds
+    (per-URL timeouts add up, especially on Windows connection handling), so a
+    request path must never pay it: callers in request threads use block=False,
+    which kicks the background refresher and returns the last known rows plus
+    their age — instant, eventually-correct. Only the startup banner and the
+    background refresher call this with block=True."""
     now = time.time()
-    if now - _PROBE["at"] < max_age:
+    age = now - _PROBE["at"]
+    if not block and age < max_age:
+        if age > 0 and _PROBE.get("stale") is None:
+            _PROBE["stale"] = False
         return _PROBE["rows"]
-    with LOCK:
-        if time.time() - _PROBE["at"] < max_age:
-            return _PROBE["rows"]
+    if not block:
+        if _SWEEP_LOCK.locked():
+            threading.Thread(target=backend_probe_rows_blocking, daemon=True).start()
+        _PROBE["stale"] = age > 0.5
+        return _PROBE["rows"]
+    return backend_probe_rows_blocking()
+
+
+def discovery_scope():
+    """Backends to probe. Explicit URLs (the 'Discovery backends' setting and
+    the attach URL) win outright: the user named their servers, so the sweep is
+    exactly those -- no llama.cpp/registry candidates, no default-port guesses.
+    With nothing configured, the defaults apply in their order."""
+    urls = []
+    for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or ""):
+        if u.strip():
+            urls.append(normalize_server_url(u.strip()))
+    if SETTINGS.get("attach"):
+        a = normalize_server_url(SETTINGS["attach"])
+        if a not in urls:
+            urls.append(a)
+    return urls, bool(urls)
+
+
+def backend_probe_rows_blocking():
+    """The synchronous sweep — startup banner and the background refresher."""
+    with _SWEEP_LOCK:
         try:
-            extra = [u.strip() for u in re.split(r"[,;\s]+", SETTINGS.get("backends") or "") if u.strip()]
-            if SETTINGS.get("attach"):
-                extra.append(SETTINGS["attach"])
-            from dqa_common import normalize_server_url
-            _PROBE["rows"] = probe_backends([normalize_server_url(u) for u in extra],
-                                            include_registry=True)
+            # scope first: explicit URLs win outright (no registry guessing,
+            # no default-port noise); only an unconfigured app falls back to
+            # the defaults
+            urls, explicit = discovery_scope()
+            rows = probe_backends(urls, include_registry=not explicit)
         except Exception as e:
             print(f"[webui2] backend probe failed: {e.__class__.__name__}: {e}")
-            _PROBE["rows"] = []
+            _PROBE["error"] = f"{e.__class__.__name__}: {e}"
+            _PROBE["rows"] = _PROBE.get("last_good_rows", [])
+        else:
+            if rows:
+                _PROBE.pop("error", None)
+                _PROBE["rows"] = rows
+                _PROBE["last_good_rows"] = [dict(r) for r in rows]
+            elif _PROBE.get("last_good_rows"):
+                _PROBE["error"] = ("refresh found no models; keeping the previous list "
+                                   f"({len(_PROBE['last_good_rows'])} models) instead of blanking the chip")
+                _PROBE["rows"] = _PROBE["last_good_rows"]
+            else:
+                _PROBE.pop("error", None)
         _PROBE["at"] = time.time()
+        _PROBE["stale"] = False
         return _PROBE["rows"]
 
 
@@ -702,13 +753,16 @@ def discovered_models(max_age=120.0):
     same one the boot banner prints), flattened into descriptors here; the
     older TTL body below it was unreachable dead code and is gone."""
     out, seen = [], set()
-    for row in backend_probe_rows(max_age=max_age):
+    for row in backend_probe_rows(max_age=max_age, block=False):
         for m in row["models"]:
             key = (m["id"], row["base"])
             if key in seen:
                 continue
             seen.add(key)
-            out.append({**m, "base": row["base"]})
+            # the row carries the server kind ("ollama"/"llamacpp"/"openai");
+            # without it in the flipped descriptor, webui2's specs misclassify
+            # ollama models (batching off, data-URL payloads 400ing)
+            out.append({**m, "base": row["base"], "server": row.get("server")})
     if not out and _PROBE.get("error"):
         out = []  # empty but explainable; status carries the reason
     return out
@@ -737,7 +791,11 @@ def status_snapshot():
             "ports": ports, "settings": SETTINGS, "self_endpoint": SELF_ENDPOINT,
             "attached": RESIDENT["attach"] or SETTINGS.get("attach"),
             "discovered": discovered_models(),
-            "probe": backend_probe_rows(),
+            "probe": _PROBE["rows"],
+            "probe_stale": bool(_PROBE.get("stale")),
+            "probe_age_s": round(time.time() - _PROBE["at"], 1) if _PROBE["at"] else None,
+            "uptime_s": round(time.time() - BOOT_AT, 1) if BOOT_AT else 0,
+            "scope": discovery_scope()[0] or "defaults",
             "port": ARGS.port,
             "local_ips": sorted(a for a in local_addresses() if a not in ("localhost",)),
             "listen_all": BIND_HOST in ("0.0.0.0", "::")}
@@ -1134,6 +1192,13 @@ async function pollStatus(){
         return esc(d.id) + (d.vision ? "👁" : "") + (d.kind === "decision" ? " ·D" : "") + " @" + (d.base||"").replace("http://127.0.0.1:", ":");
     });
     const reason = (!dd.length && s.disco_error) ? (s.disco_error) : null;
+    const scoped = (typeof s.scope === "object" && s.scope && s.scope.length) ? true : false;
+    if(!dd.length && !reason && (s.uptime_s < 25 || s.probe_stale)){
+        $("st-disco").textContent = scoped
+          ? ("discovering " + s.scope.join(", ") + " ...")
+          : "probing default backends (Ollama :11434 / llama-server :8080)...";
+        return;
+    }
     $("st-disco").textContent = dd.length ? ("discovered: " + chips.join(", ") + (dd.length > 4 ? " +" + (dd.length - 4) : ""))
         : reason ? ("discovery error: " + reason)
         : "no backends discovered - is Ollama running? (ollama serve, then ollama pull d3:2b)";
@@ -1390,7 +1455,8 @@ def main():
     if args.server and args.llama_server:
         raise SystemExit("--server and --llama-server are opposite sides of the same choice; give one only")
 
-    global MODELS_DIR, SELF_ENDPOINT, BIND_HOST, ARGS
+    global MODELS_DIR, SELF_ENDPOINT, BIND_HOST, ARGS, BOOT_AT
+    BOOT_AT = time.time()
     MODELS_DIR = args.models_dir
     ARGS, BIND_HOST = args, args.host
     if args.llama_server:
@@ -1406,6 +1472,26 @@ def main():
     PAGES_DIR.mkdir(parents=True, exist_ok=True)
     load_settings()
 
+    prows = backend_probe_rows(block=True)
+    if prows:
+        for row in prows:
+            state = (row["server"] + ", " + str(len(row["models"])) + " model(s)") if row["reachable"] \
+                else "unreachable"
+            decision_ids = [m["id"] for m in row["models"] if m["kind"] == "decision"]
+            print(f"[webui2] backend {row['base']}: {state}"
+                  + (f" (decision-capable) models: " + ", ".join(
+                      m["id"] + " [" + m["kind"] + "]" for m in row["models"][:6])
+                     if row["reachable"] and row["models"] else "")
+                  + (f"  /v1/systemone: {row['systemone']} "
+                     f"({(row.get('detail') or '')[:80]})" if row["reachable"] and row["models"] else ""))
+            if row["reachable"] and not decision_ids:
+                print("[webui2]   ^ reachable, but no decision-capable models there; pull one "
+                      "(ollama pull d3:2b / tev1 / nimble / clef-flash) - Liquid d1 entries on "
+                      "Ollama are MLX/Apple-silicon only; on NVIDIA/Windows hosts the same "
+                      "weights run via llama.cpp GGUFs (fetch.sh + this attach flow)")
+    else:
+        print("[webui2] no backend candidates reachable - 'no backends discovered' is then "
+              "accurate; check the URL/port, or set 'Discovery backends' in the settings")
     if args.server is not None:
         arg = args.server.strip()
         if not arg:
@@ -1451,28 +1537,18 @@ def main():
 
     # the boot banner answers "why does the UI see nothing?" before the user
     # has to open anything: every candidate backend probed, verdict attached
-    prows = backend_probe_rows()
-    if prows:
-        for row in prows:
-            state = (row["server"] + ", " + str(len(row["models"])) + " model(s)") if row["reachable"] \
-                else "unreachable"
-            decision_ids = [m["id"] for m in row["models"] if m["kind"] == "decision"]
-            print(f"[webui2] backend {row['base']}: {state}"
-                  + (f" (decision-capable) models: " + ", ".join(
-                      m["id"] + " [" + m["kind"] + "]" for m in row["models"][:6])
-                     if row["reachable"] and row["models"] else "")
-                  + (f"  /v1/systemone: {row['systemone']} "
-                     f"({(row.get('detail') or '')[:80]})" if row["reachable"] and row["models"] else ""))
-            if row["reachable"] and not decision_ids:
-                print("[webui2]   ^ reachable, but no decision-capable models there; pull one "
-                      "(ollama pull d3:2b / tev1 / nimble / clef-flash) - Liquid d1 entries on "
-                      "Ollama are MLX/Apple-silicon only; on NVIDIA/Windows hosts the same "
-                      "weights run via llama.cpp GGUFs (fetch.sh + this attach flow)")
-    else:
-        print("[webui2] no backend candidates reachable - 'no backends discovered' is then "
-              "accurate; check the URL/port, or set 'Discovery backends' in the settings")
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
+
+    def _refresh_loop():
+        while True:
+            time.sleep(10)
+            try:
+                backend_probe_rows_blocking()
+            except Exception as e:
+                print(f"[webui2] refresh loop: {e.__class__.__name__}: {e}")
+
+    threading.Thread(target=_refresh_loop, daemon=True).start()
     urls = " · ".join(f"http://{a}:{args.port}" for a in
                       sorted(local_addresses() - {"localhost"}, key=lambda x: (x == "127.0.0.1", x)))
     print(f"[webui2] serving {urls}  (endpoint: {SELF_ENDPOINT}; "
