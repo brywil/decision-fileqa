@@ -142,10 +142,16 @@ def preflight_gb(needed_gb, label):
 # --- server lifecycle ---------------------------------------------------------
 def normalize_server_url(url):
     """--server accepts bare `host:port` because that is what one copies out of
-    a `ps` line; the scheme and trailing slash are not the user's problem."""
+    a `ps` line; the scheme and trailing slash are not the user's problem. A
+    trailing `/v1` is stripped too: OpenAI client docs train everyone to append
+    it, and it kills every probe here (/v1/v1/models and similar) while the
+    root base serves all the routes we use."""
     url = url.strip()
     if "://" not in url:
         url = "http://" + url
+    url = url.rstrip("/")
+    if url.lower().endswith("/v1"):
+        url = url[:-3]
     return url.rstrip("/")
 
 
@@ -924,7 +930,7 @@ def discover_backend(base, timeout=4, probe_budget=6):
     llama.cpp attaches a rich architecture object (output/input modalities);
     plain models get a bounded /v1/systemone probe for the decision kind.
     Probes are capped so a forty-model library cannot stall discovery."""
-    base = base.rstrip("/")
+    base = normalize_server_url(base)
     tags = _http_json(f"{base}/api/tags", timeout=timeout)
     if isinstance(tags, dict) and tags.get("models"):
         models = []
