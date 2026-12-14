@@ -22,9 +22,9 @@ RUNS:
 import argparse, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODEL_ORDER, DEFAULT_MODELS_DIR, SAMPLES_DIR,
+from dqa_common import (DEFAULT_MODELS_DIR, SAMPLES_DIR,
                         control_ask, load_question_spec, normalize_systemone_answers,
-                        parse_attachment, parse_models, run_pass, system_one)
+                        resolve_selection, run_pass, split_server_arg, system_one)
 
 DEFAULT_FILES = [SAMPLES_DIR / "greenhouse-notes.md", SAMPLES_DIR / "changelog-1.4.2.txt"]
 
@@ -50,13 +50,22 @@ TEXT_QUESTIONS = {
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0].strip())
     p.add_argument("--files", nargs="+", help="text files to interrogate (default: bundled samples)")
-    p.add_argument("--models", default=DEFAULT_MODEL_ORDER)
+    p.add_argument("--models", default="auto",
+                   help="'auto' (default: discover on the reachable backends and pick one decision "
+                        "plus one generative model), canned registry names, discovered ids (exact, "
+                        "prefix or glob, e.g. d3), or a comma mix")
+    p.add_argument("--backend", action="append", default=None,
+                   help="backend URL to discover on (repeatable; default: $DQA_BACKEND_URL, then "
+                        "Ollama on 127.0.0.1:11434, llama-server on :8080, then the local registry)")
+    p.add_argument("--list-models", action="store_true",
+                   help="print what every reachable backend serves and exit")
     p.add_argument("--models-dir", default=DEFAULT_MODELS_DIR)
     p.add_argument("--llama-server", default=None)
     p.add_argument("--server", default=None,
                    help="attach to an ALREADY-RUNNING llama-server instead of starting one: "
-                        "[NAME@]host:port (e.g. 'd1-2B@http://gpu-box:8080'); nothing is started "
-                        "or stopped here, and no local llama.cpp checkout is needed")
+                        "[MODEL@]host:port, e.g. 'd1-2B@http://gpu-box:8080' (pins that canned "
+                        "model) — or a bare URL, which is also added to backend discovery. "
+                        "Nothing is started or stopped; no local llama.cpp needed")
     p.add_argument("--keep-server", action="store_true")
     p.add_argument("--max-chars", type=int, default=12000,
                    help="state cap; all four models fit 12k with a large margin and it keeps the")
@@ -93,24 +102,48 @@ def main():
     def make_request(srv, item):
         t0 = time.time()
         if srv.spec["kind"] == "decision":
-            env = system_one(srv.base, item["state"], None, item["qset"])
+            env = system_one(srv.base, item["state"], None, item["qset"],
+                             model=getattr(srv, "loaded_id", None))
             answers = normalize_systemone_answers(env["answers"])
             usage = env.get("usage") or {}
             raw = None
         else:
-            answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"])
+            answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"],
+                                              model=getattr(srv, "loaded_id", None))
         ms = (time.time() - t0) * 1000
         return answers, ms, usage, {"state_chars": len(item["state"]), "images": 0,
                                     "control_reply": raw, "n_questions": len(item["qset"])}
 
-    attachment = parse_attachment(args.server, parse_models(args.models))
-    for model in parse_models(args.models):
-        run_pass(model, "text" + (f".{args.tag}" if args.tag else ""), items,
-                 models_dir=args.models_dir,
-                 llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
-                 server_url=attachment[1] if attachment else None,
-                 extra_request={"max_chars": args.max_chars, "questions_spec": args.questions,
-                                "files": [str(f) for f in files]})
+    if args.list_models:
+        print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
+        resolve_selection("auto", list(args.backend or []), kinds=("decision-vision", "generative"),
+                          verbose=True)
+        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        return
+
+    attach_name, attach_url = split_server_arg(args.server) if args.server else (None, None)
+    backends = list(args.backend or []) + ([attach_url] if attach_url else [])
+    models_arg = attach_name or (args.models or "auto")
+    selection, descs = resolve_selection(models_arg, backends, kinds=("decision-vision", "generative"))
+    if not descs and attach_url is None:
+        print("[models] nothing discoverable; falling back to the canned registry "
+              "(fetch.sh will bring the weights)")
+    task_name = "text" + (f".{args.tag}" if args.tag else "")
+    for model in selection:
+        if isinstance(model, str):  # canned registry entry: Server path (start or attach)
+            run_pass(model, task_name, items,
+                     models_dir=args.models_dir,
+                     llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
+                     server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
+                     extra_request={"max_chars": args.max_chars, "questions_spec": args.questions,
+                                    "files": [str(f) for f in files]})
+        else:  # discovered model id on some backend — nothing local involved
+            run_pass(model.loaded_id, task_name, items,
+                     models_dir=args.models_dir,
+                     llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
+                     handle=model,
+                     extra_request={"max_chars": args.max_chars, "questions_spec": args.questions,
+                                    "files": [str(f) for f in files]})
 
 
 if __name__ == "__main__":

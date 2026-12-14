@@ -1,16 +1,19 @@
 # decision-fileqa
 
 Typed questions about your files — pictures, PDFs, text — answered by small
-**decision models** running in llama.cpp, with a generative model of comparable
-visual competence as the control.
+**decision models**, with a generative model of comparable visual competence as
+the control. The preferred backend is **Ollama** (`/v1/systemone` since
+v0.35), and the scripts discover whatever it serves; llama.cpp, vLLM-style
+OpenAI-compatible servers, and a canned download manifest are all supported
+behind the same discovery layer.
 
-Decision models don't write text at all. You hand a llama.cpp server a *state*
-(text, an image, or both) plus named questions (`noul` yes/no, `choice` from
-options, `score` over ordered levels), and every answer is read from a
-calibrated probability distribution in **one forward pass, zero output tokens**,
-through the TypeSafe-compatible [`/v1/systemone`](docs/llama-cpp) endpoint. The
-generative control answers the same questions as free text that is parsed back
-into the same schema, so the two answering mechanisms stay visible side by side.
+Decision models don't write text. You hand the server a *state* (text, an
+image, or both) plus named questions (`noul` yes/no, `choice` from options,
+`score` over ordered levels), and every answer is read from a calibrated
+probability distribution in **one forward pass, zero output tokens**, through
+the TypeSafe-compatible `/v1/systemone` endpoint. The generative control
+answers the same questions as free text parsed back into the same schema, so
+the two answering mechanisms stay visible side by side.
 
 ## The scripts
 
@@ -20,62 +23,74 @@ into the same schema, so the two answering mechanisms stay visible side by side.
 | `ask_image.py` | `image` | `samples/synthetic-shapes.png` | content questions + a `cows` negative control; the drawn sample gets exact-geometry questions |
 | `ask_pdf.py` | `pdf-text`, `pdf-page` | invoice PDF + image PDF | text state: doc kind/amounts/due date · page images: layout questions |
 | `summarize.py` | → `RESULTS.md` | — | rebuilds the answer matrix + clock tables from `results/` |
-| `fetch.sh` | downloads GGUFs | — | only the files the model table needs |
+| `fetch.sh` | canned downloads | — | optional fallback set (see Backends) |
 | `make_samples.sh` | builds samples | — | every bundled sample's ground truth lives in `dqa_common.EXPECTED` |
 
-Every sample is generated from checked-in sources (a drawn PNG, PostScript
-printed via `ps2pdf`, two written text files), so nothing is a black box, and
-nothing personal ships: put your own documents in with `--files` and the
-answers are recorded unchecked.
+Samples are generated from checked-in sources (a drawn PNG, PostScript printed
+via `ps2pdf`, two written text files), so nothing is a black box. Add your own
+documents with `--files`; answers for arbitrary files are recorded unchecked.
 
-## Quickstart
+**Requirements**: Python ≥3.9 with Pillow, and one reachable backend — Ollama
+≥0.35 for `/v1/systemone` (vision-capable decision models on ≥0.40), a
+llama.cpp ≥1.1 build with `server-decision.cpp`, or any OpenAI-compatible
+server for the control side. `ollama pull` handles the Ollama side; `fetch.sh`
+is only for the canned fallback set.
 
-Requires: Python ≥3.12 with Pillow, the `hf` CLI, a recent llama.cpp build with
-decision-model support (`/v1/systemone` — llama.cpp 1.1.x with
-`server-decision.cpp`), and one of the models below (GGUFs total ~21 GB).
-
-```sh
-./fetch.sh                                   # ~21 GB into ~/models/decision-fileqa
-./make_samples.sh                            # sample assets (idempotent)
-python ask_text.py    --models d1-2B,gemma4-e4b
-python ask_image.py   --keep-server          # warm sweeps
-python ask_pdf.py     --dpi 150 --max-pages 2
-python summarize.py                          # rebuilds RESULTS.md
-```
-
-**Attach mode** — point at a llama-server that is already running, locally or
-on another box; nothing is started, stopped, or loaded, and no llama.cpp
-checkout is needed where the scripts run:
+## Backends: discovery first, Ollama preferred
 
 ```sh
-python ask_text.py --models d1-2B --server d1-2B@http://gpu-box:8080
-python ask_image.py --models d1-3B --server host:9831     # bare host:port works too
+# ollama path (recommended): one pull, everything auto-discovers
+ollama pull d3:2b            # or: nimble, tev1, clef-flash, strands-decider …
+python ask_text.py           # --models auto: discovers and picks, runs
+python ask_image.py          # picks the vision-capable decision model + a control
+python ask_text.py --list-models   # see what every reachable backend serves
 ```
 
-Before the first question, the server's own `/v1/models` metadata is validated:
-a decision spec against a text-generation server, or a `d1-3B` spec over
-weights whose id is not a d1-3B build, fails loudly. A quant mismatch on the
-remote is fine and recorded in the results sidecar.
+- **Discovery order**: `--backend URL` (repeatable) → `$DQA_BACKEND_URL` →
+  Ollama on `127.0.0.1:11434` → a llama-server on `:8080` → this repo's
+  registry ports. First reachable server wins.
+- **`--models auto`** (the default) picks the first decision model —
+  vision-capable preferred — plus a generative model as the control, so a
+  plain `python ask_text.py` does the useful thing with zero configuration.
+- **`--models d3`** matches discovered ids exactly, by prefix, or as a glob
+  (`d3` selects `d3:2b` and `d3:9b`). Canned registry names still work
+  wherever the weights exist.
+- **Model ids travel in the request.** Ollama is multi-model and routes by the
+  `model` field; llama.cpp ignores it. One unified wire shape, verified 200 on
+  both.
+- **Nothing local is required**: discovery and answering work fine from a
+  machine with no llama.cpp checkout — pass `--backend http://gpu-box:11434`
+  (or `--server` for a canned-model attach).
 
-## The models
+One behavioral guard for discovery: image states batch all questions into one
+request on backends known to support it (Ollama, lfm-family ids), and fall
+back to one question per request otherwise — llama.cpp's pplx-decider path
+hard-aborts on a multi-question image request, and a safe default beats a
+crashed backend.
+
+## The canned registry (optional fallback)
+
+`fetch.sh` downloads a proven set into `~/models/decision-fileqa`; these names
+always resolve, with or without a running backend:
 
 | name (key) | weights | decision type | port | note |
 |---|---|---|---|---|
-| `d1-3B` | LiquidAI/d1-3B-GGUF `Q8_0` + mmproj `F16` (3.5 GB) | `lfm2-d1` | 9831 | the Oct-2026 open release |
-| `d1-2B` | LiquidAI/d1-2B-GGUF `Q8_0` + mmproj `F16` (2.2 GB) | `lfm3-d1` | 9835 | LFM3 generation: leads all open d1s, ~2-4x faster |
-| `d1-omni-600M` | LiquidAI/d1-omni-600M-GGUF `F16` (0.7 GB) | `lfm2-d1-omni` | 9832 | smallest; text answers strong, image answers uncalibrated |
-| `t-decision-1.4b` | zaharinea/T-Decision-1-4B-SystemOne-GGUF `Q4_K_M` + mmproj `BF16` (4.5 GB) | `pplx-decider` | 9833 | a different decision family (T-Bank, Qwen3.5 vision) |
-| `gemma4-e4b` | ggml-org/gemma-4-E4B-it-GGUF `Q8_0` + mmproj `BF16` (8.5 GB) | — (generative control) | 9834 | answers the same questions as strict JSON |
+| `d1-3B` | LiquidAI/d1-3B-GGUF `Q8_0` + mmproj `F16` (3.5 GB) | `lfm2-d1` | 9831 | Oct-2026 open release |
+| `d1-2B` | LiquidAI/d1-2B-GGUF `Q8_0` + mmproj `F16` (2.2 GB) | `lfm3-d1` | 9835 | LFM3 generation, ~2-4x faster than 3B |
+| `d1-omni-600M` | LiquidAI/d1-omni-600M-GGUF `F16` (0.7 GB) | `lfm2-d1-omni` | 9832 | text answers strong, images uncalibrated |
+| `t-decision-1.4b` | zaharinea/T-Decision-1-4B-SystemOne-GGUF `Q4_K_M` + mmproj `BF16` (4.5 GB) | `pplx-decider` | 9833 | T-Bank family (Qwen3.5 vision) |
+| `gemma4-e4b` | ggml-org/gemma-4-E4B-it-GGUF `Q8_0` + mmproj `BF16` (8.5 GB) | — (generative control) | 9834 | same questions as strict JSON |
 
-Model checkpoints are governed by their own licenses (see each HF repo).
+When a discovered model matches a canned entry on family, the results sidecar
+keeps the canned provenance (`canned_match`) while pointing at the backend
+that actually served it.
 
 ## The survey: this model class, late 2026
 
 The class is "System One"-style decision models — non-generative, typed
 answers, calibrated probabilities, one pass. TypeSafe's proprietary **Jev**
 started it; a wave of open reproductions followed within weeks, and llama.cpp
-now serves most of them behind `/v1/systemone` (arch names from llama.cpp's
-`common.h`):
+and Ollama both serve most of them behind `/v1/systemone`:
 
 | model | origin | date | base | arch |
 |---|---|---|---|---|
@@ -85,29 +100,26 @@ now serves most of them behind `/v1/systemone` (arch names from llama.cpp's
 | openjev, OpenJev-Flash-9B, OpenJev-1.1, OpenJev-2 | openjev (open Jev) | 2026-09→ | Qwen3.5→Qwen4 | `openjev` |
 | decider-2b/4b/35b-a3b | Mapika | 2026-09→ | Qwen3.5 | — (own runtime) |
 | T-Decision-1-4B | t-tech (T-Bank) | 2026-12 | Qwen3.5 vision | `pplx-decider` |
+| nimble, tev1, d3, clef(-flash), strands-decider | Ollama library | 2026-09→ | various | via Ollama |
 | granite-switch | IBM | 2026 | Granite | `granite-switch` |
-| cloudflare-clef(+omni) | Cloudflare | 2026 | — | `clef` |
-| h2o-lightning | H2O.ai | 2026 | — | `h2o-lightning` |
-| minicpm-ocr-jev | OpenBMB | 2026 | MiniCPM | `minicpm-ocr-jev` |
 | hosted: d1.2 / d1.2-ultra / d1.3 / d1.3-ultra | Liquid AI | 2026-11→ | — | API |
 
 Decision Index 0.2.1 (from the d1 card): Winnow-12B 50.02 · **d1-3B 48.57** ·
 Decider 35B-A3B 47.11 · Decider 4B 40.70 · Decider 2B 28.97 · d1-omni-600M 15.95.
-The LFM3-generation d1-2B leads all open models on Decision Index v0.3 (51.1)
-and is the default recommendation here.
+The LFM3-generation d1-2B leads all open models on Decision Index v0.3 (51.1).
 
 What the class buys (Liquid's numbers + our runs): tens-of-milliseconds
 decisions with **zero output tokens**, calibrated `P(option)` that a pipeline
 can threshold without an eval, and a schema a pipeline can wire to directly.
 What it doesn't buy: free text (these models cannot chat), knowledge at small
 sizes, and unconditional calibration — quantization moves temperatures around,
-and confidently wrong scores exist at every size. The web UIs and the survey
-here exist to make those trade-offs measurable on your own files.
+and confidently wrong scores exist at every size. The scripts and web UIs here
+exist to make those trade-offs measurable on your own files.
 
 ## Defining arbitrary questions
 
 `--questions FILE` takes a JSON spec validated before any model loads. Two
-shapes (full details in the README section below, examples in `examples/`):
+shapes (live examples in `examples/`):
 
 ```jsonc
 // uniform — same questions for every file
@@ -140,38 +152,37 @@ the ✓/✗ marks in RESULTS.md) work like this — see `examples/per-file.pdf-p
 Rules match by full path, then basename; PDF-page rules may also be keyed by
 the source PDF. Specs are validated before any server starts — wrong types,
 missing criteria, scores outside 2–10 levels, or more than 255 options fail
-with the question's name in the message. All three scripts also take
-`--questions`/`--page-questions` (ask_pdf) and `--files`; arbitrary files are
-recorded unchecked — a wrong expectation is a bug in your spec, so only assert
-what you have verified.
+with the question's name in the message.
 
 Writing questions for these models, three lessons from running them daily:
 write **option descriptions, not slugs** ("Nine or more people", not "many" —
 it is how the d1 models calibrate, and why the control once counted nine
 people as a smaller bucket); **one binary `noul` per yes/no question**, whose
 instructions name the evidence ("a banner with visible lettering", not "looks
-like a venue"); and expect small model's **score levels to print as near-integers**
-— that sharpness is a feature, a fractional level usually means the model
-couldn't place the state.
+like a venue"); and expect a good model's **score levels to print near-integers** —
+sharpness is a feature, a fractional level usually means the model couldn't
+place the state.
 
 ## The web UIs
 
-Two local web apps built on the same machinery (`WEBUI.md` has the full tour):
+Two local web apps on the same machinery (`WEBUI.md` has the full tour):
 `webui.py` (v1: in-page question builder, free-text chat with the control)
 and `webui2.py` (v2: multipart `curl`-parity endpoint, one question per ask,
-settings that persist, and a relay to test any multipart endpoint). Both serve
-the same five models, enforce one-model-resident, keep uploads entirely local,
-and v2 additionally accepts `--server d1-2B@http://gpu-box:8080` to attach at
-their backend to a llama-server you manage elsewhere.
+persisted settings, a relay to test any multipart endpoint). Both serve the
+same models — v2's model dropdown lists **discovered backends first**, v1
+tracks the canned registry — enforce one-model-resident, keep uploads entirely
+local, and v2 additionally accepts `--server d1-2B@http://gpu-box:8080` to
+attach the backend to a llama-server you manage elsewhere.
 
 ## Machine notes
 
-- `DQA_LLAMA_SERVER` (or `--llama-server`) points at a llama-server binary; a
-  plain `llama-server` on PATH is found automatically. `DQA_MODELS_DIR`
-  overrides where the GGUFs live (default `~/models/decision-fileqa`).
-- Registry ports are fixed per model: 9831, 9832, 9835 (decision), 9833
-  (decision), 9834 (control). A live matching server on its port is reused;
-  a mismatching one aborts with the reason.
+- `DQA_BACKEND_URL` (comma list) reorders discovery; `DQA_LLAMA_SERVER` (or
+  `--llama-server`) points at a llama-server binary when a canned model must
+  start locally; `DQA_MODELS_DIR` is where `fetch.sh` puts them
+  (default `~/models/decision-fileqa`).
+- Registry ports are fixed per canned model: 9831, 9832, 9835 (decision),
+  9833 (decision), 9834 (control). A live matching server on its port is
+  reused; a mismatching one aborts with the reason.
 - One model resident at a time. On unified-memory machines (GB10-class DGX
   Spark and friends) over-allocation does not fail as a clean OOM; the scripts
   check `MemAvailable` before every cold load.
@@ -181,5 +192,7 @@ their backend to a llama-server you manage elsewhere.
 
 ## Licensing
 
-Code: MIT (see `LICENSE`). Model **checkpoints** downloaded by `fetch.sh` are
-separate works with their own terms — check each Hugging Face repo card.
+Code: MIT (see `LICENSE`). Model **checkpoints** pulled by `ollama` or
+`fetch.sh` are separate works with their own terms — check each model card.
+
+

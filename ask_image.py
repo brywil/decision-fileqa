@@ -33,10 +33,10 @@ repeated runs against the same model.
 import argparse, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODEL_ORDER, DEFAULT_MODELS_DIR, SAMPLES_DIR, MODELS,
+from dqa_common import (DEFAULT_MODELS_DIR, SAMPLES_DIR, MODELS,
                         chat_question, control_ask, control_extract, control_render, encode_image,
-                        image_system_one, import_pil, load_question_spec, parse_attachment,
-                        parse_models, run_pass)
+                        image_system_one, import_pil, load_question_spec, resolve_selection,
+                        run_pass, split_server_arg)
 
 DEFAULT_FILES = [
     SAMPLES_DIR / "synthetic-shapes.png",
@@ -84,7 +84,15 @@ def questions_for(path):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0].strip())
     p.add_argument("--files", nargs="+", help="images to interrogate (default: the bundled samples)")
-    p.add_argument("--models", default=DEFAULT_MODEL_ORDER)
+    p.add_argument("--models", default="auto",
+                   help="'auto' (default: discover on the reachable backends and pick one decision "
+                        "plus one generative model), canned registry names, discovered ids (exact, "
+                        "prefix or glob, e.g. d3), or a comma mix")
+    p.add_argument("--backend", action="append", default=None,
+                   help="backend URL to discover on (repeatable; default: $DQA_BACKEND_URL, then "
+                        "Ollama on 127.0.0.1:11434, llama-server on :8080, then the local registry)")
+    p.add_argument("--list-models", action="store_true",
+                   help="print what every reachable backend serves and exit")
     p.add_argument("--models-dir", default=DEFAULT_MODELS_DIR)
     p.add_argument("--llama-server", default=None)
     p.add_argument("--server", default=None,
@@ -136,21 +144,41 @@ def main():
             answers, usage = image_system_one(srv, item["urls"], item["qset"])
             raw = None
         else:
-            answers, usage, cm = control_ask(srv.base, item["urls"], item["qset"])
+            answers, usage, cm = control_ask(srv.base, item["urls"], item["qset"],
+                                             model=getattr(srv, "loaded_id", None))
             raw = cm
         ms = (time.time() - t0) * 1000
         return answers, ms, usage, {"state": "images only", "images": len(item["urls"]),
                                     "control_reply": raw, "n_questions": len(item["qset"])}
 
     task_name = "image" + (f".{args.tag}" if args.tag else "")
-    attachment = parse_attachment(args.server, parse_models(args.models))
-    for model in parse_models(args.models):
-        run_pass(model, task_name, items, models_dir=args.models_dir,
-                 llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
-                 server_url=attachment[1] if attachment else None,
-                 extra_request={"image_max_side": args.image_max_side,
-                                "questions_spec": args.questions,
-                                "files": [str(f) for f in files]})
+    attach_name, attach_url = split_server_arg(args.server) if args.server else (None, None)
+    backends = list(args.backend or []) + ([attach_url] if attach_url else [])
+    models_arg = attach_name or (args.models or "auto")
+    selection, descs = resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"))
+    if args.list_models:
+        print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
+        resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"), verbose=True)
+        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        return
+    if not descs and attach_url is None:
+        print("[models] nothing discoverable; falling back to the canned registry "
+              "(fetch.sh will bring the weights)")
+    for model in selection:
+        if isinstance(model, str):  # canned registry entry: Server path (start or attach)
+            run_pass(model, task_name, items, models_dir=args.models_dir,
+                     llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
+                     server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
+                     extra_request={"image_max_side": args.image_max_side,
+                                    "questions_spec": args.questions,
+                                    "files": [str(f) for f in files]})
+        else:  # discovered model id on some backend — nothing local involved
+            run_pass(model.loaded_id, task_name, items, models_dir=args.models_dir,
+                     llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
+                     handle=model,
+                     extra_request={"image_max_side": args.image_max_side,
+                                    "questions_spec": args.questions,
+                                    "files": [str(f) for f in files]})
 
 
 if __name__ == "__main__":

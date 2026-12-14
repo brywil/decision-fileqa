@@ -29,7 +29,7 @@ WHAT IS WRITTEN. One result JSON per (task, model) under results/, plus one
 append-only JSONL line per (task, model, file) one sidecar per run: request, load, timings, answers, the versions that matter.
 """
 
-import atexit, base64, contextlib, io, json, os, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
+import atexit, base64, contextlib, fnmatch, io, json, os, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -134,8 +134,22 @@ def normalize_server_url(url):
     return url.rstrip("/")
 
 
+def split_server_arg(server_arg):
+    """--server [MODEL@]URL → (model_name|None, url|None). parse_attachment uses
+    it; scripts that discover models on the attached URL use it directly, with
+    the NAME@ form pinning a canned model and the bare URL meaning "discover
+    there too"."""
+    if not server_arg:
+        return None, None
+    url, name = server_arg, None
+    head, sep, rest = server_arg.partition("@")
+    if sep and "://" not in head:
+        name, url = head, rest
+    return name, normalize_server_url(url)
+
+
 def parse_attachment(server_arg, models):
-    """Resolve --server="[NAME@]URL" to (model_name, base_url) or None.
+    """Resolve --server="[MODEL@]URL" to (model_name, base_url) or None.
 
     The NAME@ prefix selects whose SPEC the attached server is graded against
     (question shapes, image-state handling, ground truth); without one, --models
@@ -143,10 +157,7 @@ def parse_attachment(server_arg, models):
     else: nothing is started, stopped or loaded there."""
     if not server_arg:
         return None
-    url, name = server_arg, None
-    head, sep, rest = server_arg.partition("@")
-    if sep and "://" not in head:
-        name, url = head, rest
+    name, url = split_server_arg(server_arg)
     if name is not None and name not in MODELS:
         raise SystemExit(f"--server NAME@...: unknown model name {name!r}; known: {', '.join(MODELS)}")
     if name is None:
@@ -395,6 +406,9 @@ def env_metadata(srv):
         "attached_external": not getattr(srv, "owns", False),
         "reused_live_server": srv.reused,
     }
+    if getattr(srv, "desc", None):
+        meta["discovered"] = True
+        meta["backend"] = srv.desc.get("server")
     if getattr(srv, "owns", False):
         meta["llama_server"] = llama_server_version()
         meta["llama_server_bin"] = str(LLAMA_SERVER_BIN)
@@ -543,11 +557,13 @@ def load_question_spec(spec_path, files, aliases=None):
     return out
 
 
-def system_one(base, state, images, questions, timeout=180):
-    """POST /v1/systemone. `state` is str / dict / None (None only for
-    image-only states, which lfm2-d1 and lfm2-d1-omni accept). Returns the full
-    JSON envelope (answers + usage). Raises with the server's own error text."""
+def system_one(base, state, images, questions, timeout=180, model=None):
+    """POST /v1/systemone. `state` is str / dict / None; `model` is the model id
+    Ollama requires (multi-model server) and llama.cpp tolerates — sending it
+    is verified on both. Raises with the server's own error text."""
     body = {"questions": questions}
+    if model:
+        body["model"] = model
     if state is not None:
         body["state"] = state
     if images:
@@ -555,7 +571,7 @@ def system_one(base, state, images, questions, timeout=180):
     return _post_json(f"{base}/v1/systemone", body, timeout=timeout, what="/v1/systemone")
 
 
-def chat_question(base, images, prompt, timeout=240, max_tokens=2048):
+def chat_question(base, images, prompt, timeout=240, max_tokens=2048, model=None):
     """POST /v1/chat/completions for the generative control. All images first,
     then the prompt. Greedy decoding: the control measured here is a parser
     feeding on the reply, so sampling noise on top of that is pure damage.
@@ -565,18 +581,22 @@ def chat_question(base, images, prompt, timeout=240, max_tokens=2048):
     be parsed from its eventual content, with the reasoning recorded so nobody
     has to guess where a reply came from. max_tokens is sized for a reasoning
     pass of this class: at 512 the thought channel consumed the budget before
-    any content existed, and every answer parsed as missing."""
+    any content existed, and every answer parsed as missing. `model` is the
+    id the discovered backend serves; llama.cpp ignores it, Ollama routes by it."""
     content = [{"type": "image_url", "image_url": {"url": u}} for u in images]
     content.append({"type": "text", "text": prompt})
-    body = {"messages": [{"role": "user", "content": content}],
-            "temperature": 0.0, "max_tokens": max_tokens, "stream": False}
+    body = {"model": model} if model else {}
+    body["messages"] = [{"role": "user", "content": content}]
+    body["temperature"] = 0.0
+    body["max_tokens"] = max_tokens
+    body["stream"] = False
     env = _post_json(f"{base}/v1/chat/completions", body, timeout=timeout, what="/v1/chat/completions")
     msg = env["choices"][0]["message"]
     usage = env.get("usage") or {}
     return msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "", usage
 
 
-def control_ask(base, images, questions, timeout=240, state=None):
+def control_ask(base, images, questions, timeout=240, state=None, model=None):
     """One control request for a question set: prompt render (with the text
     state folded in when there is one), chat call, parse. Returns
     (answers, usage, control_meta) so each script's make_request merges its own
@@ -584,7 +604,7 @@ def control_ask(base, images, questions, timeout=240, state=None):
     control the same way it reaches the decision models — an earlier version
     left it out, and the control's topic answers were blind guesses."""
     prompt = control_render(questions, state)
-    content, reasoning, usage = chat_question(base, images, prompt, timeout)
+    content, reasoning, usage = chat_question(base, images, prompt, timeout, model=model)
     if content.strip():
         src, raw = "content", content
     elif reasoning.strip():
@@ -777,18 +797,303 @@ def image_system_one(srv, urls, questions):
     if len(questions) > 1 and srv.spec.get("img_one_question_per_request"):
         raw, usage = {}, {"input_tokens": 0, "output_tokens": 0}
         for qname, q in questions.items():
-            env = system_one(srv.base, "", urls, {qname: q})
+            env = system_one(srv.base, "", urls, {qname: q}, model=getattr(srv, "loaded_id", None))
             raw[qname] = env["answers"][qname]
             u = env.get("usage") or {}
             usage["input_tokens"] += u.get("input_tokens", 0)
             usage["output_tokens"] += u.get("output_tokens", 0)
             usage["requests"] = usage.get("requests", 0) + 1
         return normalize_systemone_answers(raw), usage
-    env = system_one(srv.base, "", urls, questions)
+    env = system_one(srv.base, "", urls, questions, model=getattr(srv, "loaded_id", None))
     return normalize_systemone_answers(env["answers"]), env.get("usage") or {}
 
 
-def model_card(name):
+# --- backends + model discovery -------------------------------------------------
+# The canned MODELS registry stays as the download manifest and the fallback;
+# the preferred runtime path is discovering whatever a running backend serves.
+# Ollama has used the same TypeSafe-compatible /v1/systemone wire format since
+# v0.35 (Sept 2026) — with a top-level `model` field that llama.cpp accepts
+# too, so one request body works on both.
+
+DEFAULT_BACKEND_ORDER = ("http://127.0.0.1:11434", "http://127.0.0.1:8080")
+_ID_HINTS_BATCH = ("d1-", "lfm", "openjev", "granite", "clef", "nimble", "tev")
+
+
+def _http_json(url, timeout=4, data=None):
+    """GET (data None) or POST a JSON body. HTTPError returns code + short body,
+    which is how capability probes separate endpoint-absent (404/405) from
+    request-invalid (400-with-schema-text) from model-refuses (501)."""
+    try:
+        req = urllib.request.Request(url)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+            req.data = json.dumps(data).encode()
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return {"__error": e.code, "__body": (e.read().decode() or "")[:300]}
+        except Exception:
+            return {"__error": e.code}
+    except Exception:
+        return None
+
+
+def backend_urls(explicit=None, include_registry=True):
+    """Candidate backend URLs, most-preferred first: --backend arguments and
+    $DQA_BACKEND_URL, then Ollama's default port, a local llama-server on 8080,
+    finally this experiment's registry ports. Dedup is order-preserving."""
+    urls = []
+    if explicit:
+        urls += [normalize_server_url(u) for u in explicit if u.strip()]
+    env = os.environ.get("DQA_BACKEND_URL")
+    if env:
+        urls += [normalize_server_url(u) for u in env.split(",") if u.strip()]
+    urls += list(DEFAULT_BACKEND_ORDER)
+    if include_registry:
+        urls += [f"http://127.0.0.1:{MODELS[n]['port']}" for n in DEFAULT_MODEL_ORDER.split(",")]
+    seen, out = set(), []
+    for u in urls:
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _probe_systemone(base, model_id):
+    """One minimal noul against /v1/systemone. True = decision-capable; False =
+    endpoint absent or model refuses; "endpoint" = route exists, request was
+    schema-rejected (vLLM-style servers that still speak systemone)."""
+    r = _http_json(f"{base}/v1/systemone", timeout=15,
+                   data={"model": model_id, "state": "backend probe",
+                         "questions": {"probe": {"type": "noul",
+                                                 "instructions": "Return the probability of true."}}})
+    if r is None:
+        return None
+    if isinstance(r, dict) and "answers" in r:
+        return True
+    code = r.get("__error", 0) if isinstance(r, dict) else 0
+    if code in (404, 405):
+        return False
+    if code == 501:
+        return "endpoint"
+    if code == 400:
+        body = str(r.get("__body", "")).lower()
+        return "endpoint" if ("json" in body or "question" in body or "model" in body) else False
+    return None
+
+
+def discover_backend(base, timeout=4, probe_budget=6):
+    """Probe ONE backend → {"base", "server", "models": [...]} or None when it
+    does not answer. Ollama: /api/tags lists, /api/show yields capabilities
+    ('decision', 'vision'). Other OpenAI-compatible servers: /v1/models —
+    llama.cpp attaches a rich architecture object (output/input modalities);
+    plain models get a bounded /v1/systemone probe for the decision kind.
+    Probes are capped so a forty-model library cannot stall discovery."""
+    base = base.rstrip("/")
+    tags = _http_json(f"{base}/api/tags", timeout=timeout)
+    if isinstance(tags, dict) and tags.get("models"):
+        models = []
+        for m in tags["models"][:20]:
+            mid = m.get("name") or m.get("model") or ""
+            show = _http_json(f"{base}/api/show", timeout=timeout, data={"model": mid}) or {}
+            caps = show.get("capabilities") or []
+            size = m.get("size") or 0
+            models.append({"id": mid, "server": "ollama",
+                           "kind": "decision" if "decision" in caps else "generative",
+                           "vision": "vision" in caps, "capabilities": caps,
+                           "params": f"{size / 1024 ** 3:.1f}GB" if size else ""})
+        return {"base": base, "server": "ollama", "models": models}
+    v1 = _http_json(f"{base}/v1/models", timeout=timeout)
+    data = v1.get("data") if isinstance(v1, dict) else None
+    if not data:
+        return None
+    server = "llamacpp" if any(isinstance(m, dict) and m.get("architecture") for m in data) else "openai"
+    models, probes = [], 0
+    for m in data[:12]:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id") or ""
+        if not mid:
+            continue
+        arch = m.get("architecture") or {}
+        out_m = arch.get("output_modalities") or []
+        in_m = arch.get("input_modalities") or ["text"]
+        desc = {"id": mid, "server": "llamacpp" if arch else "openai",
+                "kind": "decision" if "decisions" in out_m else "generative",
+                "vision": "image" in in_m, "capabilities": out_m or in_m, "params": ""}
+        if not arch and desc["kind"] != "decision" and probes < probe_budget:
+            probes += 1
+            verdict = _probe_systemone(base, mid)
+            if verdict is True:
+                desc["kind"] = "decision"
+                desc["capabilities"] = ["systemone-probe"]
+            elif verdict == "endpoint":
+                desc["kind"] = "generative"
+                desc["capabilities"] = ["systemone-route"]
+        models.append(desc)
+    return {"base": base, "server": server, "models": models}
+
+
+def discover_all(urls=None, include_registry=True):
+    """Probe every candidate backend; the ones that do not answer are skipped.
+    Returns a flat, deduplicated descriptor list (each entry carries its base,
+    so models with identical names on different backends stay distinct)."""
+    out, seen = [], set()
+    for base in backend_urls(urls, include_registry=include_registry):
+        be = discover_backend(base)
+        if not be or not be["models"]:
+            continue
+        for d in be["models"]:
+            key = (d["id"], be["base"])
+            if key not in seen:
+                seen.add(key)
+                out.append({**d, "base": be["base"]})
+    return out
+
+
+def _canned_match(discovered_id):
+    """Registry provenance for a discovered id: d1-2B-Q8_0... matches the
+    canned d1-2B entry, so origin/params/released survive discovery."""
+    low = discovered_id.lower()
+    for name in MODELS:
+        stem = Path(MODELS[name]["model"]).stem.lower()
+        for cut in ("-q8_0", "-f16", "-bf16", "-q4_k_m", "-q4_0"):
+            stem = stem.replace(cut, "")
+        if stem and (stem in low or name.lower() in low):
+            return name
+    return None
+
+
+def remote_spec(desc):
+    """The behavioral spec of a discovered model. One decision matters: image
+    states batch all questions into one request on backends known to support
+    it (Ollama documents multi-question requests for nimble/d3/clef; lfm-family
+    ids on llama.cpp were verified here) and fall back to one question per
+    request otherwise, because llama.cpp's pplx-decider path hard-aborts the
+    whole server on a multi-question image request."""
+    sid = desc["id"].lower()
+    batch = desc.get("server") == "ollama" or any(h in sid for h in _ID_HINTS_BATCH)
+    decision = desc["kind"] == "decision"
+    return {"kind": desc["kind"],
+            "decision_type": f"discovered@{desc.get('server')}:{desc['id']}",
+            "img_one_question_per_request": decision and desc.get("vision") and not batch,
+            "needs_model_field": True, "port": 0,
+            "repo": f"discovered on {desc['base']}", "weights": desc["id"], "mmproj": None,
+            "origin": f"{desc.get('server', 'backend')} backend",
+            "params": desc.get("params", ""), "released": None,
+            "canned_match": _canned_match(desc["id"]), "vision": desc.get("vision", False)}
+
+
+class DiscoveredModel:
+    """Attach-only handle to one discovered model on one backend. It mirrors
+    the attributes scripts touch on Server (base, spec, loaded_id, attached,
+    reused, owns, weight_gb, modalities, port) so run_pass has exactly one code
+    path; it never owns a process, so stop() is a no-op and the backend belongs
+    to whoever runs it."""
+
+    def __init__(self, name, desc):
+        self.name = name
+        self.desc = {**desc, "canned_match": _canned_match(desc["id"])}
+        self.spec = remote_spec(desc)
+        self.base = desc["base"]
+        self.port = 0
+        self.loaded_id = desc["id"]
+        self.attached = True
+        self.reused = True
+        self.owns = False
+        self.proc = None
+        self.weight_gb = None
+        self.started_us = 0.0
+        self.modalities = (["decisions"] if self.spec["kind"] == "decision" else ["text"])
+        if self.spec["vision"]:
+            self.modalities.append("image-input")
+        self._logf = None
+
+    def _ready(self):
+        return _http_json(f"{self.base}/v1/models", timeout=8) is not None
+
+    def stop(self):
+        pass  # the backend is foreign; nothing here is ours to stop
+
+    def __repr__(self):
+        return f"<DiscoveredModel {self.name} @ {self.base}>"
+
+
+def resolve_selection(models_arg, backend_args=None, kinds=("decision", "generative"),
+                      include_registry=True, verbose=False):
+    """Turn a --models value into concrete handles. 'auto' (the default) asks
+    every reachable backend and picks the first decision model plus, for
+    control-bearing tasks, a generative one — vision-capable preferred, because
+    the picture and PDF tasks need sight on both sides of the comparison.
+    Explicit tokens match canned registry names first (they carry known
+    flags), then discovered ids by exact/prefix/glob; several candidates under
+    one prefix all come through, so 'd3' selects d3:2b and d3:9b together."""
+    if isinstance(kinds, str):
+        kinds = (kinds,)
+    descs = discover_all(backend_args, include_registry=include_registry)
+    if not descs and [m.strip() for m in models_arg.split(",") if m.strip()] == ["auto"]:
+        print("[models] no reachable backend; falling back to the canned registry "
+              "(fetch.sh will bring the weights)")
+        return list(DEFAULT_MODEL_ORDER.split(",")), []
+    if verbose:
+        for d in descs:
+            print(f"  {d['id']:<28} {d['kind']:<10} "
+                  f"{'vision' if d.get('vision') else '':<7} "
+                  f"[{d.get('server')}] {d.get('params') or ''} @ {d['base']}")
+    tokens = [m.strip() for m in models_arg.split(",") if m.strip()]
+    handles = []
+    for tok in tokens:
+        if tok == "auto":
+            for want in kinds:
+                pool = [d for d in descs if d["kind"] == ("decision" if want.startswith("d") else "generative")]
+                if want.endswith("-vision") or want.endswith("vision"):
+                    vpool = [d for d in pool if d.get("vision")]
+                    pool = vpool + pool
+                if pool:
+                    handles.append(DiscoveredModel(pool[0]["id"], pool[0]))
+            continue
+        if tok in MODELS:
+            handles.append(tok)  # canned: run through run_pass's Server path
+            continue
+        matches = [d for d in descs if d["id"] == tok]
+        if not matches:
+            matches = [d for d in descs if d["id"].startswith(tok)]
+        if not matches:
+            matches = [d for d in descs
+                       if any(fnmatch.fnmatch(d["id"], g) for g in [tok, tok + "*"])]
+        if not matches:
+            raise SystemExit(f"no model matches {tok!r} on any backend; run --list-models to see "
+                             "what the reachable backends serve (or fetch.sh for the canned set)")
+        for d in matches[:4]:  # a prefix like 'd3' should not summon nine servers
+            handles.append(DiscoveredModel(d["id"], d))
+    # dedup handles by (id, base), canned entries pass through
+    keyed, out = set(), []
+    for h in handles:
+        key = h if isinstance(h, str) else (h.loaded_id, h.base)
+        if key not in keyed:
+            keyed.add(key)
+            out.append(h)
+    return out, descs
+
+
+def model_card(name, srv=None):
+    """Sidecar card. Canned entries carry fetch.sh provenance; discovered
+    models get their card from the descriptor, enriched by a canned match so
+    origin/params/released survive discovery on an external backend."""
+    if srv is not None and getattr(srv, "desc", None):
+        canned = srv.desc.get("canned_match")
+        card = {"name": name, "kind": srv.spec["kind"], "decision_type": srv.spec["decision_type"],
+                "repo": srv.spec["repo"], "weights": srv.spec["weights"], "mmproj": None,
+                "origin": srv.spec["origin"], "params": srv.spec["params"],
+                "released": srv.spec["released"], "discovered": True,
+                "backend": srv.desc.get("server"), "vision": srv.spec["vision"]}
+        if canned and canned in MODELS:
+            card["canned_match"] = canned
+            card.update({k: MODELS[canned][k] for k in ("origin", "params", "released")
+                         if MODELS[canned].get(k)})
+            card["repo"] = MODELS[canned]["repo"]
+        return card
     s = MODELS[name]
     return {"name": name, "kind": s["kind"], "decision_type": s["decision_type"],
             "repo": s["repo"], "weights": s["model"], "mmproj": s["mmproj"],
@@ -804,58 +1109,66 @@ def parse_models(spec):
 
 
 def run_pass(model, task, items, models_dir=DEFAULT_MODELS_DIR, llama_server=None,
-             keep=False, make_request=None, extra_request=None, server_url=None):
+             keep=False, make_request=None, extra_request=None, server_url=None, handle=None):
     """One model over one task's items.
 
-    items are already-prepared dicts with the fields make_request needs. Per
-    item this records one JSONL row (the granular, sidecar-style record) and the
-    (task, model) level result JSON at the end. make_request(srv, item) returns
-    (answers, ms, usage, request_meta); a raised exception is recorded as an
-    error row for that item instead of aborting the pass. With server_url, the
-    backend is an already-running server and nothing is started locally.
-    """
+    `model` is a canned registry name (Server path, started/attached per the
+    usual rules) — or pass `handle`, a DiscoveredModel from resolve_selection,
+    and only the attach path is used. items are already-prepared dicts with the
+    fields make_request needs. Per item this records one JSONL row (the
+    granular sidecar record) and the (task, model) level result JSON at the
+    end. make_request(srv, item) returns (answers, ms, usage, request_meta); a
+    raised exception is recorded as an error row for that item instead of
+    aborting the pass."""
+    if handle is not None:
+        srv, metadata = handle, env_metadata(handle)
+        return _pass(model, task, items, srv, metadata, make_request, extra_request)
     with serving(model, models_dir, llama_server, keep, server_url) as (srv, metadata):
-        t0 = time.time()
-        per_item, times, usage_all = [], [], {}
-        for item in items:
-            file_path = item["file"]
-            matched = None  # ground-truth marks; None when the try fails or no truth exists
-            try:
-                answers, ms, usage, req_meta = make_request(srv, item)
-                # ground truth, in priority order: a --questions spec may carry
-                # per-file "expected" answers directly; otherwise the bundled
-                # samples' table (a PDF page image inherits its source PDF's
-                # expectations); arbitrary inputs get no marks at all
-                gt = item.get("expected") or gt_for(item.get("gt_file") or file_path)
-                if gt:
-                    matched = {}
-                    for qname in item.get("question_ids", []):
-                        if qname in gt and isinstance(answers, dict) and qname in answers:
-                            a = answers[qname]
-                            if a.get("type") == "noul":
-                                matched[qname] = (a.get("answer") is True) == (gt[qname] is True)
-                            elif a.get("type") == "choice":
-                                matched[qname] = str(a.get("answer")).lower() == str(gt[qname]).lower()
-                            elif a.get("type") == "score":
-                                av, gv = a.get("answer"), gt[qname]
-                                matched[qname] = (round(av) == gv) if isinstance(av, float) else (av == gv)
-            except Exception as e:  # one bad item must not sink the model's whole pass
-                answers, ms, usage, req_meta = {"error": str(e)}, None, {}, {"failed": True}
-            if ms is not None:
-                times.append(ms)
-                if usage:
-                    usage_all = usage  # per-request usage; last one stands for the envelope
-            append_jsonl(model, task, file_path, answers, ms or 0, usage or {},
-                         extra={"request_meta": req_meta, "matched": matched})
-            per_item.append({"file": str(file_path), "answers": answers,
-                             "ms": round(ms, 1) if ms is not None else None,
-                             "request_meta": req_meta, "matched": matched})
-            print(f"[{task}/{model}] {Path(file_path).name}: {summary_of(answers)}"
-                  + (f" ({ms:.0f} ms)" if ms is not None else " [FAILED]"))
-        save_result(task, model, model_card(model), metadata,
-                    request={"n_items": len(items), "question_sets_are_per_file": True, **(extra_request or {})},
-                    answers=per_item, total_s=time.time() - t0, per_request_ms=times,
-                    usage=usage_all)
+        return _pass(model, task, items, srv, metadata, make_request, extra_request)
+
+
+def _pass(model, task, items, srv, metadata, make_request, extra_request):
+    t0 = time.time()
+    per_item, times, usage_all = [], [], {}
+    for item in items:
+        file_path = item["file"]
+        matched = None  # ground-truth marks; None when the try fails or no truth exists
+        try:
+            answers, ms, usage, req_meta = make_request(srv, item)
+            # ground truth, in priority order: a --questions spec may carry
+            # per-file "expected" answers directly; otherwise the bundled
+            # samples' table (a PDF page image inherits its source PDF's
+            # expectations); arbitrary inputs get no marks at all
+            gt = item.get("expected") or gt_for(item.get("gt_file") or file_path)
+            if gt:
+                matched = {}
+                for qname in item.get("question_ids", []):
+                    if qname in gt and isinstance(answers, dict) and qname in answers:
+                        a = answers[qname]
+                        if a.get("type") == "noul":
+                            matched[qname] = (a.get("answer") is True) == (gt[qname] is True)
+                        elif a.get("type") == "choice":
+                            matched[qname] = str(a.get("answer")).lower() == str(gt[qname]).lower()
+                        elif a.get("type") == "score":
+                            av, gv = a.get("answer"), gt[qname]
+                            matched[qname] = (round(av) == gv) if isinstance(av, float) else (av == gv)
+        except Exception as e:  # one bad item must not sink the model's whole pass
+            answers, ms, usage, req_meta = {"error": str(e)}, None, {}, {"failed": True}
+        if ms is not None:
+            times.append(ms)
+            if usage:
+                usage_all = usage  # per-request usage; last one stands for the envelope
+        append_jsonl(model, task, file_path, answers, ms or 0, usage or {},
+                     extra={"request_meta": req_meta, "matched": matched})
+        per_item.append({"file": str(file_path), "answers": answers,
+                         "ms": round(ms, 1) if ms is not None else None,
+                         "request_meta": req_meta, "matched": matched})
+        print(f"[{task}/{model}] {Path(file_path).name}: {summary_of(answers)}"
+              + (f" ({ms:.0f} ms)" if ms is not None else " [FAILED]"))
+    save_result(task, model, model_card(model, srv), metadata,
+                request={"n_items": len(items), "question_sets_are_per_file": True, **(extra_request or {})},
+                answers=per_item, total_s=time.time() - t0, per_request_ms=times,
+                usage=usage_all)
     return per_item
 
 

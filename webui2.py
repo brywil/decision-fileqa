@@ -64,8 +64,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, Server, control_ask, chat_question,
-                        encode_image, free_gb, image_system_one, import_pil,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question,
+                        discover_all, encode_image, free_gb, image_system_one, import_pil,
+                        normalize_server_url, remote_spec, system_one,
+                        normalize_server_url, system_one,
                         normalize_server_url, system_one,
                         normalize_systemone_answers, sanitize_question, system_one)
 from webui import build_question_set  # shared question validator
@@ -357,6 +359,22 @@ def adopt_live_server():
 
 
 def ensure_server(model_name):
+    if model_name not in MODELS:
+        # a discovered id: the backend is foreign and already serving; nothing
+        # local is involved beyond building the handle
+        d = next((d for d in discovered_models() if d["id"] == model_name), None)
+        if d is None:
+            discovered_models()
+            d = next((d for d in _DISCO["models"] if d["id"] == model_name), None)
+        if d is None:
+            raise RuntimeError(f"unknown model {model_name!r}: not in the registry and not on any "
+                               "reachable backend (see /api/status 'discovered')")
+        if RESIDENT["model"] == model_name and RESIDENT["srv"]:
+            return RESIDENT["srv"], True
+        srv = DiscoveredModel(model_name, d)
+        RESIDENT.update(model=model_name, srv=srv, attach=None)
+        print(f"[webui2] backend {model_name} -> {d['base']} (discovered, {d['kind']})")
+        return srv, True
     attach = SETTINGS.get("attach")
     if attach:
         # an attached backend is someone else's process: no weights check, no
@@ -426,8 +444,8 @@ def save_settings(new):
     for k, v in new.items():
         if k not in DEFAULT_SETTINGS:
             raise ValueError(f"unknown setting {k!r}")
-    if "model" in new and new["model"] not in MODELS:
-        raise ValueError(f"unknown model {new['model']!r}; known: {', '.join(MODELS)}")
+    if "model" in new and new["model"] not in model_choices():
+        raise ValueError(f"unknown model {new['model']!r}; known: {', '.join(model_choices())}")
     if "endpoint" in new and new["endpoint"]:
         ep = str(new["endpoint"]).strip()
         u = urllib.parse.urlparse(ep)
@@ -464,9 +482,14 @@ def save_settings(new):
 def process_multipart(fields, files, via):
     """The one dispatch both /api/process and self-targeted /api/submit use."""
     model_name = fields.get("model") or SETTINGS["model"]
-    if model_name not in MODELS:
-        raise ValueError(f"unknown model {model_name!r}; known: {', '.join(MODELS)}")
-    spec = MODELS[model_name]
+    if model_name not in MODELS and model_name not in [d["id"] for d in discovered_models()]:
+        raise ValueError(f"unknown model {model_name!r}; known: {', '.join(model_choices())}")
+    spec = MODELS.get(model_name)  # canned spec; discovered models get theirs remote
+    if spec is None:
+        disc = next((d for d in discovered_models() if d["id"] == model_name), None)
+        if disc is None:
+            raise ValueError(f"{model_name!r} vanished between discovery and dispatch; retry")
+        spec = remote_spec(disc)
     pdf_mode = fields.get("pdf_mode") or SETTINGS["pdf_mode"]
 
     uploads, names = [], []
@@ -517,16 +540,19 @@ def process_multipart(fields, files, via):
     base = srv.base
 
     if spec["kind"] == "decision":
+        mid = None
+        if srv.loaded_id:
+            mid = srv.loaded_id
         if urls and state:
             def call():
-                env = system_one(base, state, urls, qset)
+                env = system_one(base, state, urls, qset, model=mid)
                 return normalize_systemone_answers(env["answers"]), env.get("usage") or {}
         elif urls:
             def call():
                 return image_system_one(srv, urls, qset)
         else:
             def call():
-                env = system_one(base, state, None, qset)
+                env = system_one(base, state, None, qset, model=mid)
                 return normalize_systemone_answers(env["answers"]), env.get("usage") or {}
         (answers, usage), retried = ask_with_recovery(model_name, call, out, ", ".join(names))
         if retried:
@@ -534,7 +560,8 @@ def process_multipart(fields, files, via):
         out.update(answers=answers, questions=qset, usage=usage)
     else:
         (answers, usage, meta), retried = ask_with_recovery(
-            model_name, lambda: control_ask(base, urls or [], qset, state=state), out,
+            model_name, lambda: control_ask(base, urls or [], qset, state=state,
+                                            model=getattr(srv, "loaded_id", None)), out,
             ", ".join(names))
         if retried:
             out["retried_after_server_error"] = True
@@ -596,6 +623,37 @@ def primary_address():
         return "127.0.0.1"
 
 
+_DISCO = {"at": 0.0, "models": []}
+
+
+def discovered_models(max_age=120.0):
+    """Backend discovery with a TTL: status polls every ~3 s must not rescan
+    every backend; a lock keeps one sweep at a time and results older than
+    max_age are refreshed by whoever gets there first."""
+    now = time.time()
+    if now - _DISCO["at"] < max_age:
+        return _DISCO["models"]
+    with LOCK:
+        if time.time() - _DISCO["at"] < max_age:
+            return _DISCO["models"]
+        try:
+            _DISCO["models"] = discover_all(include_registry=True)
+        except Exception as e:
+            print(f"[webui2] discovery failed: {e.__class__.__name__}: {e}")
+        _DISCO["at"] = time.time()
+        return _DISCO["models"]
+
+
+def model_choices():
+    """What the model dropdown serves: canned registry names plus every
+    discovered id, which may include the same d1 on a remote backend."""
+    out = list(MODELS)
+    for d in discovered_models():
+        if d["id"] not in out:
+            out.append(d["id"])
+    return out
+
+
 def status_snapshot():
     ports = {}
     for name, s in MODELS.items():
@@ -608,6 +666,7 @@ def status_snapshot():
     return {"resident": RESIDENT["model"], "mem_available_gb": round(free_gb(), 1),
             "ports": ports, "settings": SETTINGS, "self_endpoint": SELF_ENDPOINT,
             "attached": RESIDENT["attach"] or SETTINGS.get("attach"),
+            "discovered": discovered_models(),
             "port": ARGS.port,
             "local_ips": sorted(a for a in local_addresses() if a not in ("localhost",)),
             "listen_all": BIND_HOST in ("0.0.0.0", "::")}
@@ -942,7 +1001,7 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
 
 <script>
 const MODELS = /*__MODELS__*/null;
-let staged = [], settings = null, selfEndpoint = "", localIps = [], selfPort = 0;
+let staged = [], settings = null, lastDisco = [], selfEndpoint = "", localIps = [], selfPort = 0;
 
 function $(id){return document.getElementById(id)}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
@@ -958,11 +1017,12 @@ function isSelfEndpoint(ep){
 async function pollStatus(){
   try{
     const s = await (await fetch("/api/status")).json();
+    lastDisco = s.discovered || [];
     $("st-mem").textContent = s.mem_available_gb + " GB";
     $("st-resident").textContent = s.resident ? ((s.settings && s.settings.attach) ? "attached: " + s.resident : "resident: " + s.resident)
                                               : ((s.settings && s.settings.attach) ? "backend attached: " + s.settings.attach : "no model resident");
     selfEndpoint = s.self_endpoint || ""; localIps = s.local_ips || []; selfPort = s.port;
-    if(!settings){ settings = s.settings; renderConfig(); fillModal(); }
+    if(!settings){ settings = s.settings; renderConfig(); fillModal(lastDisco); }
   }catch(e){}
 }
 setInterval(pollStatus, 3000); pollStatus();
@@ -990,12 +1050,19 @@ function renderConfig(){
 }
 
 /* --- modal ------------------------------------------------------------- */
-function fillModal(){
+function fillModal(disco){
   if(!settings) return;
   $("s-endpoint").value = settings.endpoint || "";
   $("s-attach").value = settings.attach || "";
-  $("s-model").innerHTML = Object.keys(MODELS).map(n =>
-     `<option value="${n}" ${n===settings.model?"selected":""}>${n} — ${MODELS[n].params}</option>`).join("");
+  let ids = Object.keys(MODELS);
+  (disco||[]).forEach(function(d){ if(ids.indexOf(d.id)<0) ids.push(d.id); });
+  $("s-model").innerHTML = ids.map(function(n){
+      const d = (disco||[]).find(function(x){return x.id===n;});
+      const tag = d ? (d.kind + (d.vision ? "+vision" : "") + " · " + d.server) : "";
+      const sel = (n===settings.model) ? " selected" : "";
+      const cannedParams = (MODELS[n] && MODELS[n].params) ? " — " + MODELS[n].params : "";
+      return "<option value=\"" + n.replace(/"/g,"&quot;") + "\"" + sel + ">" + n + (tag ? "  ·  " + tag : cannedParams) + "</option>";
+  }).join("");
   const q = settings.question || {};
   $("s-qtext").value = q.text || ""; $("s-qtype").value = q.type || "noul";
   $("s-qopts").value = q.options || ""; $("s-qlvls").value = q.levels || "";
@@ -1006,7 +1073,7 @@ function showEditors(){
   $("s-lvls-wrap").style.display = $("s-qtype").value==="score" ? "" : "none";
 }
 $("s-qtype").onchange = showEditors;
-$("cfgbtn").onclick = ()=>{ fillModal(); $("modal").style.display="flex"; $("s-msg").textContent=""; };
+$("cfgbtn").onclick = ()=>{ fillModal(lastDisco); $("modal").style.display="flex"; $("s-msg").textContent=""; };
 $("s-close").onclick = ()=>{ $("modal").style.display="none"; };
 $("s-save").onclick = async ()=>{
   $("s-msg").textContent = "saving…"; $("s-msg").style.color = "";

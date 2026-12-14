@@ -29,11 +29,11 @@ RUNS:
 import argparse, subprocess, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODEL_ORDER, DEFAULT_MODELS_DIR, SAMPLES_DIR,
+from dqa_common import (DEFAULT_MODELS_DIR, SAMPLES_DIR,
                         chat_question, control_ask, control_extract, control_render, encode_image,
                         import_pil, image_system_one, load_question_spec,
-                        normalize_systemone_answers, parse_attachment, parse_models,
-                        run_pass, system_one)
+                        normalize_systemone_answers, resolve_selection,
+                        run_pass, split_server_arg, system_one)
 
 DEFAULT_FILES = [SAMPLES_DIR / "doc_invoice.ps.pdf", SAMPLES_DIR / "synthetic-shapes.pdf"]
 
@@ -92,7 +92,15 @@ def pdf_text(pdf, max_chars):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0].strip())
     p.add_argument("--files", nargs="+", help="PDFs to interrogate (default: bundled samples)")
-    p.add_argument("--models", default=DEFAULT_MODEL_ORDER)
+    p.add_argument("--models", default="auto",
+                   help="'auto' (default: discover on the reachable backends and pick one decision "
+                        "plus one generative model), canned registry names, discovered ids (exact, "
+                        "prefix or glob), or a comma mix")
+    p.add_argument("--backend", action="append", default=None,
+                   help="backend URL to discover on (repeatable; default: $DQA_BACKEND_URL, then "
+                        "Ollama on 127.0.0.1:11434, llama-server on :8080, then the local registry)")
+    p.add_argument("--list-models", action="store_true",
+                   help="print what every reachable backend serves and exit")
     p.add_argument("--models-dir", default=DEFAULT_MODELS_DIR)
     p.add_argument("--llama-server", default=None)
     p.add_argument("--server", default=None,
@@ -126,10 +134,20 @@ def main():
     task = ("pdf-text", "pdf-page")
     if args.tag:
         task = tuple(f"{t}.{args.tag}" for t in task)
-    attachment = parse_attachment(args.server, parse_models(args.models))
-    attach_url = attachment[1] if attachment else None
+    attach_name, attach_url = split_server_arg(args.server) if args.server else (None, None)
+    backends = list(args.backend or []) + ([attach_url] if attach_url else [])
+    models_arg = attach_name or (args.models or "auto")
+    selection, descs = resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"))
+    if args.list_models:
+        print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
+        resolve_selection(models_arg, backends, kinds=("decision-vision", "generative-vision"), verbose=True)
+        print("canned registry (fetch.sh): d1-3B, d1-2B, d1-omni-600M, t-decision-1.4b, gemma4-e4b")
+        return
+    if not descs and attach_url is None:
+        print("[models] nothing discoverable; falling back to the canned registry "
+              "(fetch.sh will bring the weights)")
 
-    for model in parse_models(args.models):
+    for model in selection:
         # ---- pass 1: text state ------------------------------------------------
         # keep=True only when the page pass will reuse the server; otherwise the
         # run below owns the whole lifecycle itself.
@@ -152,17 +170,26 @@ def main():
                     usage = env.get("usage") or {}
                     raw = None
                 else:
-                    answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"])
+                    answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"],
+                                                      model=getattr(srv, "loaded_id", None))
                 ms = (time.time() - t0) * 1000
                 return answers, ms, usage, {"state_chars": len(item["state"]), "images": 0,
                                             "control_reply": raw, "n_questions": len(item["qset"])}
 
-            run_pass(model, task[0], text_items, models_dir=args.models_dir,
-                     llama_server=args.llama_server, keep=keep_text, make_request=make_request,
-                     server_url=attach_url,
-                     extra_request={"mode": "text-state", "max_chars": args.max_chars,
-                                    "questions_spec": args.questions,
-                                    "files": [str(f) for f in files]})
+            if isinstance(model, str):  # canned entry: Server path (start or attach)
+                run_pass(model, task[0], text_items, models_dir=args.models_dir,
+                         llama_server=args.llama_server, keep=keep_text, make_request=make_request,
+                         server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
+                         extra_request={"mode": "text-state", "max_chars": args.max_chars,
+                                        "questions_spec": args.questions,
+                                        "files": [str(f) for f in files]})
+            else:  # discovered model id on some backend — nothing local involved
+                run_pass(model.loaded_id, task[0], text_items, models_dir=args.models_dir,
+                         llama_server=args.llama_server, keep=False, make_request=make_request,
+                         handle=model,
+                         extra_request={"mode": "text-state", "max_chars": args.max_chars,
+                                        "questions_spec": args.questions,
+                                        "files": [str(f) for f in files]})
 
         # ---- pass 2: page images ------------------------------------------------
         if args.mode in ("both", "pages"):
@@ -190,7 +217,8 @@ def main():
                     answers, usage = image_system_one(srv, item["urls"], item["qset"])
                     raw = None
                 else:
-                    answers, usage, raw = control_ask(srv.base, item["urls"], item["qset"])
+                    answers, usage, raw = control_ask(srv.base, item["urls"], item["qset"],
+                                                      model=getattr(srv, "loaded_id", None))
                 ms = (time.time() - t0) * 1000
                 return answers, ms, usage, {"state": "page image", "images": 1,
                                             "source_pdf": str(item["pdf"]),
@@ -198,12 +226,20 @@ def main():
 
             # the LAST run_pass cleans up the server it started; --keep from a
             # previous pass means this one reuses it, so no reload in between
-            run_pass(model, task[1], page_items, models_dir=args.models_dir,
-                     llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
-                     server_url=attach_url,
-                     extra_request={"mode": "page-images", "dpi": args.dpi, "max_pages": args.max_pages,
-                                    "page_questions_spec": args.page_questions,
-                                    "files": [str(f) for f in files]})
+            if isinstance(model, str):  # canned entry: Server path (start or attach; --keep ends it)
+                run_pass(model, task[1], page_items, models_dir=args.models_dir,
+                         llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
+                         server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
+                         extra_request={"mode": "page-images", "dpi": args.dpi, "max_pages": args.max_pages,
+                                        "page_questions_spec": args.page_questions,
+                                        "files": [str(f) for f in files]})
+            else:  # discovered model id — the backend is foreign; no lifecycle here
+                run_pass(model.loaded_id, task[1], page_items, models_dir=args.models_dir,
+                         llama_server=args.llama_server, keep=False, make_request=make_request,
+                         handle=model,
+                         extra_request={"mode": "page-images", "dpi": args.dpi, "max_pages": args.max_pages,
+                                        "page_questions_spec": args.page_questions,
+                                        "files": [str(f) for f in files]})
 
 
 if __name__ == "__main__":
