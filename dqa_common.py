@@ -477,24 +477,98 @@ def encode_image(img, max_side, quality=88):
 
 
 def pdf_tools_missing():
-    """The poppler binaries the PDF text/page passes shell out to. Checked with
-    shutil.which so an environment without them names the gap the same way the
-    Pillow gate does."""
+    """Poppler-binary check, kept for diagnose/banner display."""
     return [t for t in ("pdftotext", "pdftoppm") if shutil.which(t) is None]
 
 
+def pdfium_available():
+    try:
+        import pypdfium2  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def pdf_stack():
+    """'poppler' (both binaries present, the verified fast path), 'pdfium'
+    (pip-installable pypdfium2, cross-platform, no system binaries), or None."""
+    if not pdf_tools_missing():
+        return "poppler"
+    return "pdfium" if pdfium_available() else None
+
+
 def require_pdf_tools():
-    """PDF support gate: raises a catchable, per-OS actionable error when the
-    poppler binaries are missing (same contract as the Pillow gate); returns
-    True on success so callers and tests can assert the presence path."""
-    missing = pdf_tools_missing()
-    if missing:
+    """PDF gate, same contract (catchable with actionable text, True on
+    success). Two routes satisfy it: poppler's pdftotext/pdftoppm binaries, or
+    the pip-installable pypdfium2. PDFium is the Windows answer -- no manual
+    system installs."""
+
+    def _require(route):
+        if route == "poppler":
+            missing = pdf_tools_missing()
+            if missing:
+                raise RuntimeError("the selected poppler route is broken: "
+                                   "missing " + " and ".join(missing))
+        elif route == "pdfium":
+            if not pdfium_available():
+                raise RuntimeError("the pdfium route is broken: pypdfium2 import failed")
+        return route
+
+    route = pdf_stack()
+    if route is None:
         raise RuntimeError(
-            "PDF support needs poppler's " + " and ".join(missing) + ". Install and "
-            "re-run:  Linux: sudo apt install poppler-utils  |  macOS: brew install poppler  |  "
-            "Windows: scoop install poppler  (or the Release zip at "
-            "github.com/oschwartz10612/poppler-windows, bin/ on PATH)")
-    return True
+            "PDF support needs one of two routes. (1) pip-installable, no system "
+            "packages:  py -m pip install pypdfium2   or (2) poppler binaries on PATH:  "
+            "Linux: sudo apt install poppler-utils  |  macOS: brew install poppler  |  "
+            "Windows: scoop install poppler  (Release zip: github.com/oschwartz10612/poppler-windows)")
+    return _require(route)
+
+
+def pdf_text(pdf, max_chars=12000):
+    """Full-document text, poppler first, PDFium fallback. The three call sites
+    (ask_pdf, webui, webui2) delegate here so the route logic lives once."""
+    require_pdf_tools()
+    if pdf_stack() == "poppler":
+        out = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
+                             check=True, capture_output=True, text=True,
+                             timeout=60).stdout
+        return out[:max_chars]
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(str(pdf))
+    try:
+        pages = []
+        for page in doc:
+            tp = page.get_textpage()
+            pages.append(tp.get_text_range() or "")
+    finally:
+        doc.close()
+    return "\n".join(pages)[:max_chars]
+
+
+def pdf_pages(pdf, dpi=150, max_pages=2, workdir=Path("/tmp/opencode/decision-fileqa-pages")):
+    """Render the first max_pages pages to JPEGs in workdir; returns paths.
+    poppler pdftoppm first (verified), PDFium render fallback."""
+    require_pdf_tools()
+    pdf = Path(pdf)
+    prefix = Path(workdir) / pdf.stem
+    if pdf_stack() == "poppler":
+        subprocess.run(["pdftoppm", "-jpeg", "-r", str(dpi),
+                        "-f", "1", "-l", str(max_pages), str(pdf), str(prefix)],
+                       check=True, capture_output=True, timeout=120)
+        return sorted(Path(workdir).glob(f"{pdf.stem}-*.jpg"))
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(str(pdf))
+    try:
+        out = []
+        scale = dpi / 72
+        for i in range(min(len(doc), max_pages)):
+            pil = doc[i].render(scale=scale).to_pil()
+            target = Path(workdir) / f"{pdf.stem}-{i + 1}.jpg"
+            pil.convert("RGB").save(target, format="JPEG", quality=88)
+            out.append(target)
+        return out
+    finally:
+        doc.close()
 
 
 def import_pil():

@@ -157,30 +157,45 @@ def image_payloads_are_shaped_per_backend():
 
 
 @test
-def missing_poppler_surfaces_actionable_runtimeerror(monkey=None):
-    # the PDF gate must name the missing binaries and the per-OS install hint,
-    # catchable in the request path like the Pillow gate
-    import shutil
-    saved_which = shutil.which
-    def fake_which(cmd):
-        return None if cmd in ("pdftotext", "pdftoppm") else saved_which(cmd)
-    shutil.which = fake_which
+def pdf_text_and_pages_via_pdfium_when_poppler_absent():
+    import shutil as _shut
+    saved = _shut.which
+    _shut.which = lambda cmd: None if cmd in ("pdftotext", "pdftoppm") else saved(cmd)
     try:
-        try:
-            c.require_pdf_tools()
-            raise AssertionError("require_pdf_tools passed without poppler")
-        except RuntimeError as e:
-            assert "pdftotext" in str(e) and "poppler" in str(e) and "Windows" in str(e)
-        except SystemExit as e:
-            raise AssertionError(f"SystemExit leaks into the request path: {e}")
+        assert c.pdf_stack() == "pdfium"
+        txt = c.pdf_text(c.SAMPLES_DIR / "doc_invoice.ps.pdf", max_chars=4000)
+        assert "GREENHOUSE SUPPLY CO." in txt
+        import tempfile
+        pages = c.pdf_pages(c.SAMPLES_DIR / "doc_invoice.ps.pdf", dpi=100,
+                            max_pages=2, workdir=Path(tempfile.mkdtemp()))
+        assert pages and pages[0].exists() and pages[0].stat().st_size > 1000
+        print(f"      (pdfium extracted {len(txt)} chars, rendered {len(pages)} page(s))")
     finally:
-        shutil.which = saved_which
-    # present case: no raise
-    if shutil.which("pdftotext"):
-        assert c.require_pdf_tools() is True
+        _shut.which = saved
 
 
 @test
+def neither_pdf_route_names_both_fixes():
+    import shutil as _shut
+    import builtins
+    saved_which, real_import = _shut.which, builtins.__import__
+    _shut.which = lambda cmd: None if cmd in ("pdftotext", "pdftoppm") else saved(cmd)
+    def guarded_import(name, *a, **k):
+        if name == "pypdfium2":
+            raise ImportError("stubbed out for the test")
+        return real_import(name, *a, **k)
+    builtins.__import__ = guarded_import
+    try:
+        try:
+            c.require_pdf_tools()
+            raise AssertionError("PDF gate passed with neither route")
+        except RuntimeError as e:
+            assert "pypdfium2" in str(e) and "poppler" in str(e)
+    finally:
+        _shut.which = saved_which
+        builtins.__import__ = real_import
+
+
 def missing_pillow_raises_catchable_runtimeerror():
     # a missing dependency must surface as a catchable, actionable error at
     # request time (json error), never as a thread-killing SystemExit

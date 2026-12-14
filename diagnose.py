@@ -56,6 +56,9 @@ def main():
                                           "http_proxy", "https_proxy", "all_proxy") if os.environ.get(k)}
     print("proxy env:", proxies or "none set")
     print("DQA_BACKEND_URL:", os.environ.get("DQA_BACKEND_URL") or "not set")
+    stack = c.pdf_stack()
+    print(f"pdf route: {stack or 'MISSING (PDF questions will error)'}"
+          + ("" if stack else "  -- fix: py -m pip install pypdfium2, or install poppler"))
     import shutil
     missing = [t for t in ("pdftotext", "pdftoppm") if shutil.which(t) is None]
     if missing:

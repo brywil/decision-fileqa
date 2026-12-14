@@ -29,7 +29,8 @@ RUNS:
 import argparse, subprocess, time
 from pathlib import Path
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR, require_pdf_tools,
+from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
+                        pdf_pages as c_pdf_pages, pdf_text as c_pdf_text,
                         chat_question, control_ask, control_extract, control_render, encode_image,
                         import_pil, image_system_one, load_question_spec,
                         normalize_systemone_answers, resolve_selection,
@@ -66,29 +67,12 @@ PDF_PAGE_QUESTIONS = {
 
 
 def pdf_pages(pdf, dpi, max_pages, workdir):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
-    """pdftoppm -> list of rendered page paths, prefix-N. Returns [] on failure
-    so the page pass records a clean error instead of crashing the text pass."""
-    prefix = workdir / Path(pdf).stem
-    out = []
-    try:
-        subprocess.run(["pdftoppm", "-jpeg", "-r", str(dpi),
-                        "-f", "1", "-l", str(max_pages), str(pdf), str(prefix)],
-                       check=True, capture_output=True, timeout=120)
-        out = sorted(workdir.glob(f"{Path(pdf).stem}-*.jpg"))
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        print(f"[pdf] could not rasterize {pdf}: {e.__class__.__name__}")
-    return out
-
+    """Delegates to dqa_common pdf_pages (poppler first, PDFium fallback)."""
+    return c_pdf_pages(pdf, dpi=dpi, max_pages=max_pages, workdir=workdir)
 
 def pdf_text(pdf, max_chars):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
-    try:
-        txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
-                             check=True, capture_output=True, text=True, timeout=60).stdout
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        return ""
-    return txt[:max_chars]
+    """Delegates to dqa_common pdf_text (poppler first, PDFium fallback)."""
+    return c_pdf_text(pdf, max_chars=max_chars)
 
 
 def main():

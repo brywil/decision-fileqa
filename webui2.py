@@ -64,7 +64,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
-from dqa_common import (DEFAULT_MODELS_DIR, MODELS, DiscoveredModel, Server, control_ask, chat_question, require_pdf_tools,
+from dqa_common import (DEFAULT_MODELS_DIR, pdf_stack, MODELS, DiscoveredModel, Server, control_ask, chat_question, require_pdf_tools,
+                        pdf_pages as dqa_pdf_pages, pdf_text as dqa_pdf_text,
                         discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil, backend_image_urls, 
                         normalize_server_url, pdf_tools_missing, pillow_available, probe_backends, remote_spec, system_one,
                         normalize_server_url, system_one,
@@ -189,29 +190,24 @@ def stage_upload(name, raw):
 
 # --- content -> state (same passes as the ask_* scripts, v1's build_parts) -----
 def pdf_text(pdf):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
-    try:
-        txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
-                             check=True, capture_output=True, text=True, timeout=60).stdout
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"pdftotext failed for {pdf}: {e.__class__.__name__}")
-    return txt.strip()
+    """Delegates to dqa_common pdf_text (poppler first, PDFium fallback)."""
+    return dqa_pdf_text(pdf, max_chars=12000).strip()
 
 
 def pdf_pages(path, hid, dpi, max_pages):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
+    """Rasterize (cached) through dqa_common pdf_pages (poppler or PDFium)."""
     out_dir = PAGES_DIR / hid[:16]
     out_dir.mkdir(parents=True, exist_ok=True)
     cached = sorted(out_dir.glob("page-*.jpg"))
     if cached:
         return cached[:max_pages]
-    prefix = out_dir / "page"
-    try:
-        subprocess.run(["pdftoppm", "-jpeg", "-r", str(dpi), "-f", "1", "-l", str(max_pages),
-                        str(path), str(prefix)], check=True, capture_output=True, timeout=120)
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"pdftoppm failed for {path.name}: {e.__class__.__name__}")
-    return sorted(out_dir.glob("page-*.jpg"))[:max_pages]
+    pages = dqa_pdf_pages(path, dpi=dpi, max_pages=max_pages, workdir=out_dir)
+    out = []
+    for i, src in enumerate(pages, 1):
+        target = out_dir / f"page-{i}.jpg"
+        shutil.copyfile(src, target)
+        out.append(target)
+    return out[:max_pages]
 
 
 def build_state_parts(uploads, pasted, *, pdf_mode, dpi, max_pages, text_chars,
@@ -1574,6 +1570,14 @@ def main():
         print("[webui2]     Linux: sudo apt install poppler-utils  |  macOS: brew install poppler  |  "
               "Windows: scoop install poppler (bin/ on PATH)")
         print("[webui2] text, .docx and image questions are unaffected.")
+    route = pdf_stack()
+    if route is None:
+        print("[webui2] DEPENDENCY MISSING: no PDF route (pip path:  py -m pip install pypdfium2  "
+              "or install poppler: Linux apt poppler-utils / macOS brew / Windows scoop). "
+              "PDF uploads will error; text, .docx and images are unaffected.")
+    else:
+        print(f"[webui2] PDF route: {route}"
+              + (" (poppler preferred; pip path: pypdfium2)" if route == "poppler" else ""))
     import atexit
     atexit.register(stop_all)
     adopt_live_server()

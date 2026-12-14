@@ -50,6 +50,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, Server, control_ask, chat_question, require_pdf_tools,
+                        pdf_pages as dqa_pdf_pages, pdf_text as dqa_pdf_text,
                         encode_image, free_gb, image_system_one, import_pil,
                         normalize_systemone_answers, sanitize_question, system_one)
 
@@ -134,30 +135,25 @@ def save_index():
 
 # --- state assembly -----------------------------------------------------------
 def pdf_text(pdf):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
-    try:
-        txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"],
-                             check=True, capture_output=True, text=True, timeout=60).stdout
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"pdftotext failed for {pdf}: {e.__class__.__name__}")
-    return txt.strip()
+    """Delegates to dqa_common pdf_text (poppler first, PDFium fallback)."""
+    return dqa_pdf_text(pdf, max_chars=24000).strip()
 
 
 def pdf_pages(item, dpi, max_pages):
-    require_pdf_tools()  # poppler binary gate; raises actionable per-OS hints
-    """Rasterize (cached) like ask_pdf.pdf_pages: pdftoppm -> sorted jpg paths."""
+    """Rasterize (cached) through dqa_common pdf_pages (poppler or PDFium)."""
     out_dir = PAGES_DIR / item["id"]
     out_dir.mkdir(parents=True, exist_ok=True)
     cached = sorted(out_dir.glob("page-*.jpg"))
     if cached:
         return cached[:max_pages]
-    prefix = out_dir / "page"
-    try:
-        subprocess.run(["pdftoppm", "-jpeg", "-r", str(dpi), "-f", "1", "-l", str(max_pages),
-                        item["path"], str(prefix)], check=True, capture_output=True, timeout=120)
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"pdftoppm failed for {item['name']}: {e.__class__.__name__}")
-    return sorted(out_dir.glob("page-*.jpg"))[:max_pages]
+    pages = dqa_pdf_pages(item["path"], dpi=dpi, max_pages=max_pages, workdir=out_dir)
+    # normalize names to the v1 cache convention (page-N), keep mtimes
+    out = []
+    for i, src in enumerate(pages, 1):
+        target = out_dir / f"page-{i}.jpg"
+        shutil.copyfile(src, target)
+        out.append(target)
+    return out[:max_pages]
 
 
 def build_parts(content_ids, pasted_text, *, pdf_mode, dpi, max_pages, text_chars,

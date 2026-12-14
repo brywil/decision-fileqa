@@ -31,7 +31,8 @@ via `ps2pdf`, two written text files), so nothing is a black box. Add your own
 documents with `--files`; answers for arbitrary files are recorded unchecked.
 
 **Requirements**: Python ≥3.9, `py -m pip install -r requirements.txt` (Pillow is the
-only pip dependency), poppler's `pdftotext`/`pdftoppm` on PATH for the PDF passes
+only pip dependency), for the PDF passes: `py -m pip install pypdfium2` (pip,
+no system binaries) or poppler's `pdftotext`/`pdftoppm` on PATH
 (`apt install poppler-utils` / `brew install poppler` / `scoop install poppler`),
 and one reachable backend — Ollama
 ≥0.35 for `/v1/systemone` (vision-capable decision models on ≥0.40), a
