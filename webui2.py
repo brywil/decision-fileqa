@@ -55,7 +55,7 @@ RUN:
     python webui2.py --host 0.0.0.0        # LAN + loopback
 """
 
-import argparse, base64, hashlib, re, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, xml.etree.ElementTree as ET, zipfile
+import argparse, shutil, base64, hashlib, re, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, xml.etree.ElementTree as ET, zipfile
 from email import policy as email_policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -663,14 +663,19 @@ def log_row(row):
 def local_addresses():
     """Every IPv4 address this box answers on (loopback, LAN, Tailscale...)."""
     addrs = {"127.0.0.1", "localhost"}
-    try:  # `ip` catches every interface, including tailscale0, which neither
-        out = subprocess.run(["ip", "-4", "-o", "addr", "show"],  # hostname resolution nor the route trick see
-                             capture_output=True, text=True, timeout=10).stdout
-        for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
-            addrs.add(m.group(1))
-    except Exception as e:
-        print(f"[webui2] 'ip addr' not usable ({e.__class__.__name__}); falling back "
-              "to socket-based address discovery")
+    if sys.platform == "linux" and shutil.which("ip"):
+        # `ip addr` enumerates every interface (tailscale0 included) but only
+        # exists on Linux; macOS and Windows have neither the command nor a
+        # need for it -- the socket fallback below enumerates fine there, and
+        # an absent `ip` is an expected condition, not an error, so no warning.
+        try:
+            out = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
+                addrs.add(m.group(1))
+        except Exception as e:
+            print(f"[webui2] 'ip addr' failed ({e.__class__.__name__}); falling back "
+                  "to socket-based address discovery")
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect_ex(("8.8.8.8", 80))  # no packet sent; reveals the primary route
