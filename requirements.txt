@@ -1,11 +1,13 @@
 pillow>=10
 pypdfium2>=4
 
-# PDF routes: pypdfium2 is the pip-installable default (no system packages).
-# poppler's pdftotext/pdftoppm binaries are the alternative route and take
-# precedence when both are on PATH:
-#   Linux:   sudo apt install poppler-utils
-#   macOS:   brew install poppler
-#   Windows: scoop install poppler  (or the Release zip from
-#            github.com/oschwartz10612/poppler-windows, bin/ on PATH)
+# PDF routes (see also README):
+#   route 1 (pip, no system packages): pypdfium2 above -- text extraction and
+#   page rendering, wheels for every platform
+#   route 2 (system, takes precedence when installed): poppler's pdftotext and
+#   pdftoppm binaries
+#       Linux:   sudo apt install poppler-utils
+#       macOS:   brew install poppler
+#       Windows: scoop install poppler  (or the Release zip from
+#                github.com/oschwartz10612/poppler-windows, bin/ on PATH)
 # .docx needs nothing extra (stdlib zip + OOXML walk). Images need Pillow.
