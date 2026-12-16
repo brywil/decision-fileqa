@@ -209,6 +209,9 @@ python ask_text.py --files notes.txt \
 `examples/compliance-hipaa-itar-cui.json` shows the shape (`contains_hipaa`,
 `contains_itar`, `contains_cui` with distinct `guidance`); `examples/references/`
 holds short synthetic definitions used by the retrieval demo and tests.
+The v2 web UI (`webui2.py`) exposes the same flow: select a questions JSON,
+preview the validated questions/guidance in the page, attach reference
+`.md`/`.txt` files, submit, and see every batched answer in one response.
 
 ## The web UIs
 

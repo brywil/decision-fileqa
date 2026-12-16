@@ -236,6 +236,8 @@ def build_question_set(questions):
             n += 1
         seen.add(name)
         spec = {"type": qtype, "instructions": text}
+        if q.get("guidance"):
+            spec["guidance"] = q.get("guidance")
         if qtype == "choice":
             crit = {}
             for line in (q.get("options") or "").splitlines():

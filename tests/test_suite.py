@@ -118,6 +118,34 @@ def reference_guidance_is_per_question_short_and_batched():
 
 
 @test
+def webui2_questions_json_validates_batches_and_guidance():
+    import webui2
+    raw = {
+        "contains_hipaa": {"type": "noul", "instructions": "HIPAA?",
+                           "guidance": "count PHI"},
+        "contains_itar": {"type": "noul", "instructions": "ITAR?",
+                          "guidance": "count USML technical data"},
+    }
+    qset, preview = webui2.parse_questions_json(json.dumps(raw))
+    assert list(qset) == ["contains_hipaa", "contains_itar"]
+    assert "Guidance: count PHI" in qset["contains_hipaa"]["instructions"]
+    assert preview[0]["guidance"] == "count PHI"
+    # {"questions": {...}} wrapper and a per-file default rule both work
+    q2, _ = webui2.parse_questions_json(json.dumps({"questions": raw}))
+    assert list(q2) == ["contains_hipaa", "contains_itar"]
+    q3, _ = webui2.parse_questions_json(json.dumps({"default": {"questions": raw}}))
+    assert list(q3) == ["contains_hipaa", "contains_itar"]
+    # uploaded reference docs index in memory and inject per question
+    idx = c.ReferenceIndex.from_documents(
+        [("hipaa.md", "# HIPAA\nHIPAA-protected health information includes medical record numbers."),
+         ("itar.md", "# ITAR\nITAR-controlled technical data includes USML engineering drawings.")])
+    aug, meta = c.apply_references(qset, idx, top_k=1, max_chars=150)
+    assert "HIPAA" in aug["contains_hipaa"]["instructions"].split("Reference information:", 1)[1]
+    assert "ITAR" in aug["contains_itar"]["instructions"].split("Reference information:", 1)[1]
+    assert meta["contains_hipaa"]["chunks"][0]["id"] == "hipaa#1"
+
+
+@test
 def reply_parser_salvages_the_three_common_shapes():
     assert c.parse_json_reply('{"a": 1}')[0]["a"] == 1
     got, _ = c.parse_json_reply('```json\n{"a": true}\n```')

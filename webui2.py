@@ -20,14 +20,19 @@ rewrite requested on 2026-12-12:
                  rejected loudly before the first question, and the registry
                  listeners are left alone. Empty (default) = manage locally.
       model      which registry model answers locally (d1-3B by default)
-      question   text + type (noul / choice / score) + options or levels,
-                 validated with dqa_common.sanitize_question before saving
+      question   text + type (noul / choice / score) + options or levels
+                 + optional short guidance for that question, validated with
+                 dqa_common.sanitize_question before saving
+      reference_top_k / reference_max_chars
+                 cap how much retrieved reference text is injected per question
 
   MULTIPART IS THE WIRE FORMAT (not JSON-in-base64 like v1):
       curl -F file=@invoice.pdf -F 'question=Is this an invoice?' \
            -F model=d1-3B http://<this-app-host>:9856/api/process
       # repeat -F file=@ for more files; -F text=... for pasted content;
       # -F questions_json='{"q1": {...}}' overrides the single-question path
+      # (batched; each question may carry its own "guidance");
+      # repeat -F reference=@rules.md for per-question retrieved snippets
 
       POST /api/process  always processes locally through the SAME machinery
                          as the ask_* scripts and v1 (registry ports, one model
@@ -68,8 +73,8 @@ from dqa_common import (DEFAULT_MODELS_DIR, pdf_stack, MODELS, DiscoveredModel, 
                         pdf_pages as dqa_pdf_pages, pdf_text as dqa_pdf_text,
                         discover_all, discover_backend, encode_image, free_gb, image_system_one, import_pil, backend_image_urls, 
                         normalize_server_url, pdf_tools_missing, pillow_available, probe_backends, remote_spec, system_one,
-                        normalize_server_url, system_one,
-                        normalize_systemone_answers, sanitize_question, system_one)
+                        normalize_systemone_answers, sanitize_question,
+                        ReferenceIndex, apply_references)
 from webui import build_question_set  # shared question validator
 
 APP_DIR = REPO / "webui2"
@@ -101,7 +106,9 @@ DEFAULT_SETTINGS = {
     "backends": None,
     "pdf_mode": "text",
     "question": {"text": "Is this document an invoice or a bill?", "type": "noul",
-                 "options": "", "levels": ""},
+                 "options": "", "levels": "", "guidance": ""},
+    "reference_top_k": 2,
+    "reference_max_chars": 500,
 }
 
 LOCK = threading.Lock()
@@ -453,6 +460,8 @@ def load_settings():
                     SETTINGS[k] = saved[k]
         except Exception as e:
             print(f"[webui2] settings ignored ({e.__class__.__name__}); using defaults")
+    q_saved = SETTINGS.get("question") if isinstance(SETTINGS.get("question"), dict) else {}
+    SETTINGS["question"] = {**DEFAULT_SETTINGS["question"], **q_saved}
     if not SETTINGS.get("endpoint"):
         SETTINGS["endpoint"] = SELF_ENDPOINT or "http://127.0.0.1:9856/api/process"
     else:
@@ -482,10 +491,52 @@ def load_settings():
 def validate_question_fields(q):
     """Round-trip a settings question through the real validator before saving."""
     try:
-        build_question_set([{k: q.get(k, "") for k in ("text", "type", "options", "levels")}])
+        build_question_set([{k: q.get(k, "") for k in ("text", "type", "options", "levels", "guidance")}])
     except ValueError as e:
         return str(e)
     return None
+
+
+def parse_questions_json(raw_text):
+    """Validate a questions_json payload into (sanitized qset, preview rows).
+    Accepts a uniform question set, a {"questions": {...}} wrapper, or a
+    per-file spec with a "default" rule (used for this single state). Each
+    question may carry its own short "guidance" string; sanitize_question
+    folds that guidance into the question's instructions before dispatch."""
+    try:
+        spec = json.loads(raw_text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"questions_json is not valid JSON: {e}")
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError("questions_json must be a non-empty JSON object")
+    if ("questions" in spec and isinstance(spec["questions"], dict)
+            and "type" not in spec["questions"]):
+        spec = spec["questions"]
+    elif not all(isinstance(v, dict) and "type" in v for v in spec.values()):
+        entry = spec.get("default")
+        if isinstance(entry, dict) and "type" not in entry and isinstance(entry.get("questions"), dict):
+            entry = entry["questions"]
+        if not isinstance(entry, dict) or not all(
+                isinstance(v, dict) and "type" in v for v in entry.values()):
+            raise ValueError("questions_json must be a uniform question set "
+                             "(name -> {type, instructions, ...}) or contain a default rule")
+        spec = entry
+    qset, preview = {}, []
+    for name, q in spec.items():
+        if not isinstance(q, dict):
+            raise ValueError(f"questions_json[{name}] must be an object")
+        try:
+            sanitized = sanitize_question(q, name, f"questions_json[{name}]")
+        except SystemExit as e:
+            raise ValueError(str(e))
+        qset[name] = sanitized
+        preview.append({"name": name, "type": sanitized["type"],
+                        "instructions": q.get("instructions", ""),
+                        "guidance": q.get("guidance", "") or "",
+                        "criteria": sanitized.get("criteria")})
+    if not qset:
+        raise ValueError("questions_json contains no questions")
+    return qset, preview
 
 
 def save_settings(new):
@@ -534,6 +585,15 @@ def save_settings(new):
         if err:
             raise ValueError(f"question invalid: {err}")
         new["question"] = merged
+    for key in ("reference_top_k", "reference_max_chars"):
+        if key in new:
+            try:
+                val = int(new[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} must be a positive integer")
+            if val < 1:
+                raise ValueError(f"{key} must be >= 1")
+            new[key] = val
     SETTINGS.update(new)
     APP_DIR.mkdir(parents=True, exist_ok=True)
     SETTINGS_PATH.write_text(json.dumps(SETTINGS, indent=1))
@@ -554,9 +614,13 @@ def process_multipart(fields, files, via):
         spec = remote_spec(disc)
     pdf_mode = fields.get("pdf_mode") or SETTINGS["pdf_mode"]
 
-    uploads, names = [], []
+    uploads, names, ref_docs, ref_names = [], [], [], []
     for fieldname, fname, raw in files:
         if not raw:
+            continue
+        if fieldname in ("reference", "references", "reference_file", "reference_files"):
+            ref_docs.append((fname, raw.decode("utf-8", "replace")))
+            ref_names.append(fname)
             continue
         kind, path, hid = stage_upload(fname, raw)
         uploads.append((fname, kind, path, hid))
@@ -566,25 +630,26 @@ def process_multipart(fields, files, via):
         raise ValueError("no content: attach file parts or pass text=<pasted text>")
 
     if fields.get("questions_json"):
-        try:
-            spec_q = json.loads(fields["questions_json"])
-        except json.JSONDecodeError as e:
-            raise ValueError(f"questions_json is not valid JSON: {e}")
-        if not isinstance(spec_q, dict):
-            raise ValueError("questions_json must be a JSON object (dqa question set)")
-        qset = {}
-        for i, (name, q) in enumerate(spec_q.items()):
-            try:
-                qset[name] = sanitize_question(q, name, f"questions_json[{name}]")
-            except SystemExit as e:
-                raise ValueError(str(e))
+        qset, _preview = parse_questions_json(fields["questions_json"])
     else:
         q = SETTINGS["question"]
         question_text = fields.get("question") or q.get("text") or ""
+        guidance = fields.get("guidance") if fields.get("guidance") is not None else q.get("guidance", "")
         qset = build_question_set([{ "text": question_text,
                                      "type": fields.get("type") or q.get("type") or "noul",
                                      "options": fields.get("options") if fields.get("options") is not None else q.get("options", ""),
-                                     "levels": fields.get("levels") if fields.get("levels") is not None else q.get("levels", "")}])
+                                     "levels": fields.get("levels") if fields.get("levels") is not None else q.get("levels", ""),
+                                     "guidance": guidance or ""}])
+
+    ref_meta = {}
+    if ref_docs:
+        try:
+            ref_index = ReferenceIndex.from_documents(ref_docs)
+            top_k = int(fields.get("reference_top_k") or SETTINGS.get("reference_top_k", 2))
+            max_chars = int(fields.get("reference_max_chars") or SETTINGS.get("reference_max_chars", 500))
+            qset, ref_meta = apply_references(qset, ref_index, top_k=top_k, max_chars=max_chars)
+        except SystemExit as e:
+            raise ValueError(str(e))
 
     state, urls, notes = build_state_parts(uploads, pasted, pdf_mode=pdf_mode,
                                            dpi=150, max_pages=4, text_chars=12000,
@@ -634,6 +699,9 @@ def process_multipart(fields, files, via):
     out["ms"] = round((time.time() - t0) * 1000, 1)
     out["content_notes"] = notes
     out["files"] = names
+    if ref_docs:
+        out["reference_files"] = ref_names
+        out["references_used"] = ref_meta
     return out
 
 
@@ -931,6 +999,11 @@ class Handler(BaseHTTPRequestHandler):
             ctype = self.headers.get("Content-Type", "")
             if self.path == "/api/settings":
                 self._json(200, {"ok": True, "settings": save_settings(json.loads(body.decode()))})
+            elif self.path == "/api/questions/validate":
+                payload = json.loads(body.decode())
+                qset, preview = parse_questions_json(payload.get("questions_json", ""))
+                self._json(200, {"ok": True, "count": len(preview), "questions": preview,
+                                 "sanitized": qset})
             elif self.path == "/api/stop":
                 with LOCK:
                     stop_all()
@@ -956,7 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "error": f"{e.__class__.__name__}: {e}"})
                         raise
                     log_row({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **{
-                        k: out.get(k) for k in ("via", "model", "files")}, "ms": out.get("ms"),
+                        k: out.get(k) for k in ("via", "model", "files", "reference_files",
+                                                "references_used")}, "ms": out.get("ms"),
                         "answers": out.get("answers"), "usage": out.get("usage"),
                         "notes": out.get("content_notes"),
                         "retried": out.get("retried_after_server_error"),
@@ -1054,6 +1128,11 @@ button.mini:hover{border-color:var(--bad)}
 .config .v{font:12px var(--mono);color:var(--tx);word-break:break-all}
 .badge{font:10px var(--mono);padding:2px 7px;border-radius:4px;background:#1d2430;color:var(--dim)}
 .badge.bad{color:var(--bad)} .badge.warn{color:var(--warn)} .badge.okc{color:var(--ok)}
+.qcard{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;padding:8px 10px;margin-bottom:6px}
+.qcard .qh{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.qcard .qn{font:11px var(--mono);color:var(--acc)}
+.qcard .qt{font-size:13px;margin-top:4px;white-space:pre-wrap}
+.qcard .qg{font:11px/1.4 var(--mono);color:var(--dim);margin-top:5px;white-space:pre-wrap}
 #results .ans{border:1px solid var(--edge);border-radius:10px;padding:11px 13px;margin-bottom:10px;background:#0b0e13}
 .ans .qh{display:flex;gap:8px;align-items:baseline;margin-bottom:7px}
 .ans .qn{font:11px var(--mono);color:var(--dim);word-break:break-all}
@@ -1110,6 +1189,16 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
 <section>
   <h2>2 · Target &amp; question</h2>
   <div class="config" id="cfgview"></div>
+  <label style="margin-top:14px">Question set JSON (optional — overrides the configured single question; batched questions with per-question guidance)</label>
+  <div class="row">
+    <input type="file" id="qjsonfile" accept=".json,application/json" style="flex:2">
+    <button id="qjsonclear" class="ghost" style="flex:0 0 auto">Clear JSON</button>
+  </div>
+  <div class="tiny" id="qjsonstatus" style="margin-top:5px">No JSON selected — using the question configured in Settings.</div>
+  <div id="qpreview" style="margin-top:8px"></div>
+  <label style="margin-top:12px">Reference documents (optional — .md / .markdown / .txt; short matching snippets are retrieved per question)</label>
+  <input type="file" id="refinp" multiple accept=".md,.markdown,.txt,text/markdown,text/plain">
+  <div id="refitems" style="margin-top:6px"></div>
   <div style="margin-top:14px">
     <button class="primary" id="submitbtn" style="padding:9px 22px">Submit</button>
     <span class="tiny" id="note"></span>
@@ -1152,11 +1241,17 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
     <textarea id="s-qopts" rows="4" placeholder="invoice — A bill for goods or services&#10;letter — Correspondence"></textarea></div>
   <div id="s-lvls-wrap"><label>Levels — LOWEST level first (2–10 lines)</label>
     <textarea id="s-qlvls" rows="3" placeholder="not at all&#10;mixed&#10;strictly"></textarea></div>
+  <label>Short guidance for this question (optional)</label>
+  <textarea id="s-qguide" rows="2" placeholder="e.g. count only individually identifiable health information"></textarea>
   <label>PDF handling default</label>
   <select id="s-pdfmode">
     <option value="text">extract text</option>
     <option value="pages">render pages</option>
   </select>
+  <div class="row">
+    <div><label>Reference chunks per question</label><input type="text" id="s-reftopk" placeholder="2"></div>
+    <div><label>Max reference chars per question</label><input type="text" id="s-refchars" placeholder="500"></div>
+  </div>
   <div class="meta" style="margin-top:14px">
     <button class="primary" id="s-save">Save</button>
     <button id="s-close">Close</button>
@@ -1172,6 +1267,7 @@ pre.raw{background:#0b0e13;border:1px solid var(--edge);border-radius:8px;paddin
 <script>
 const MODELS = /*__MODELS__*/null;
 let staged = [], settings = null, lastDisco = [], selfEndpoint = "", localIps = [], selfPort = 0;
+let refStaged = [], questionSpecText = "", questionSpecName = "", questionPreview = [], questionSpecError = "";
 
 function $(id){return document.getElementById(id)}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
@@ -1264,6 +1360,68 @@ function renderConfig(){
   $("note").textContent = isSelf ? "" : "submit posts multipart to the remote endpoint above";
 }
 
+function renderQuestionPreview(){
+  const box = $("qpreview"), st = $("qjsonstatus");
+  if(!box || !st) return;
+  if(!questionSpecText){
+    st.textContent = "No JSON selected — using the question configured in Settings.";
+    box.innerHTML = "";
+    return;
+  }
+  if(questionSpecError){
+    st.textContent = "Loaded " + questionSpecName + " — invalid";
+    box.innerHTML = `<div class="ans" style="border-color:var(--bad);color:var(--bad)">${esc(questionSpecError)}</div>`;
+    return;
+  }
+  st.textContent = "Loaded " + questionSpecName + " — " + questionPreview.length + " question(s), batched into one request";
+  box.innerHTML = questionPreview.map(function(q){
+    let crit = "";
+    if(q.type === "choice" && q.criteria && typeof q.criteria === "object"){
+      crit = `<div class="qg">options: ${esc(Object.keys(q.criteria).join(", "))}</div>`;
+    } else if(q.type === "score" && Array.isArray(q.criteria)){
+      crit = `<div class="qg">levels: ${esc(q.criteria.map(function(x,i){ return i + "=" + x; }).join(" | "))}</div>`;
+    }
+    const g = q.guidance ? `<div class="qg">guidance: ${esc(q.guidance)}</div>` : "";
+    return `<div class="qcard"><div class="qh"><span class="qn">${esc(q.name)}</span>
+      <span class="badge">${esc(q.type)}</span></div>
+      <div class="qt">${esc(q.instructions || "")}</div>${g}${crit}</div>`;
+  }).join("") || `<div class="tiny">No questions in JSON.</div>`;
+}
+
+async function loadQuestionSpecFile(file){
+  questionSpecName = file.name; questionSpecText = ""; questionPreview = []; questionSpecError = "";
+  try{
+    questionSpecText = await file.text();
+    const r = await (await fetch("/api/questions/validate", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({questions_json: questionSpecText})})).json();
+    if(!r.ok) throw new Error(r.error || "invalid questions JSON");
+    questionPreview = r.questions || [];
+  }catch(e){
+    questionPreview = []; questionSpecError = String(e.message || e);
+  }
+  renderQuestionPreview();
+}
+renderQuestionPreview();
+
+function renderRefItems(){
+  const box = $("refitems");
+  if(!box) return;
+  box.innerHTML = "";
+  if(!refStaged.length){
+    box.innerHTML = `<span class="tiny">no reference documents selected</span>`;
+    return;
+  }
+  for(const f of refStaged){
+    const el = document.createElement("div"); el.className = "item";
+    el.innerHTML = `<span class="k">ref</span><span class="n" title="${esc(f.name)}">${esc(f.name)}</span>
+      <button class="mini">remove</button>`;
+    el.querySelector("button").onclick = ()=>{ refStaged = refStaged.filter(x=>x!==f); renderRefItems(); };
+    box.appendChild(el);
+  }
+}
+renderRefItems();
+
 /* --- modal ------------------------------------------------------------- */
 function fillModal(disco){
   if(!settings) return;
@@ -1283,6 +1441,9 @@ function fillModal(disco){
   const q = settings.question || {};
   $("s-qtext").value = q.text || ""; $("s-qtype").value = q.type || "noul";
   $("s-qopts").value = q.options || ""; $("s-qlvls").value = q.levels || "";
+  $("s-qguide").value = q.guidance || "";
+  $("s-reftopk").value = settings.reference_top_k ?? 2;
+  $("s-refchars").value = settings.reference_max_chars ?? 500;
   $("s-pdfmode").value = settings.pdf_mode || "text"; showEditors();
 }
 function showEditors(){
@@ -1298,10 +1459,13 @@ $("s-save").onclick = async ()=>{
     attach:$("s-attach").value.trim() || null,
     backends:$("s-backends").value.trim() || null,
     pdf_mode:$("s-pdfmode").value,
+    reference_top_k:$("s-reftopk").value.trim(),
+    reference_max_chars:$("s-refchars").value.trim(),
     question:{ text:$("s-qtext").value.trim(),
                type:$("s-qtype").value,
                options:$("s-qtype").value==="choice" ? $("s-qopts").value : "",
-               levels:$("s-qtype").value==="score" ? $("s-qlvls").value : "" } };
+               levels:$("s-qtype").value==="score" ? $("s-qlvls").value : "",
+               guidance:$("s-qguide").value.trim() } };
   try{
     const r = await (await fetch("/api/settings",{method:"POST",
       headers:{"Content-Type":"application/json"},
@@ -1310,6 +1474,22 @@ $("s-save").onclick = async ()=>{
     settings = r.settings; renderConfig();
     $("s-msg").textContent = "saved"; $("s-msg").style.color="var(--ok)";
   }catch(e){ $("s-msg").textContent = String(e); $("s-msg").style.color="var(--bad)" }
+};
+
+/* --- question JSON + reference uploads --------------------------------- */
+$("qjsonfile").onchange = async e=>{
+  const f = e.target.files[0]; e.target.value = "";
+  if(f) await loadQuestionSpecFile(f);
+};
+$("qjsonclear").onclick = ()=>{
+  questionSpecText = ""; questionSpecName = ""; questionPreview = []; questionSpecError = "";
+  $("qjsonfile").value = ""; renderQuestionPreview();
+};
+$("refinp").onchange = e=>{
+  for(const f of e.target.files){
+    if(!refStaged.some(x=>x.name===f.name && x.size===f.size)) refStaged.push(f);
+  }
+  e.target.value = ""; renderRefItems();
 };
 
 /* --- staging ----------------------------------------------------------- */
@@ -1353,10 +1533,13 @@ renderItems();
 $("submitbtn").onclick = async ()=>{
   err("");
   if(!staged.length && !$("paste").value.trim()){ err("nothing to submit: drop files or paste text"); return }
+  if(questionSpecText && questionSpecError){ err("questions JSON is invalid: " + questionSpecError); return }
   const fd = new FormData();
   for(const f of staged) fd.append("file", f, f.name);
   if($("paste").value.trim()) fd.append("text", $("paste").value.trim());
   fd.append("pdf_mode", $("pdfmode").value);
+  if(questionSpecText) fd.append("questions_json", questionSpecText);
+  for(const f of refStaged) fd.append("reference", f, f.name);
   asking(true, !isSelfEndpoint(settings.endpoint||"")
       ? `POSTing ${staged.length} file(s) to ${settings.endpoint}…` : "Processing…");
   const t0 = performance.now();
@@ -1381,6 +1564,34 @@ function bar(label,p,best){
     <div class="t"><div class="f" style="width:${w}%"></div></div>
     <span class="p">${(p??0).toFixed(2)}</span></div>`;
 }
+function answerHtml(qname, a, qdef, ref){
+  let inner = "";
+  if(qdef && qdef.instructions)
+    inner += `<div class="tiny" style="margin-bottom:6px;white-space:pre-wrap">${esc(qdef.instructions)}</div>`;
+  inner += `<div class="qh"><span class="qn">${esc(qname)}</span>`;
+  if(a.type==="noul"){
+    const txt = a.answer===true ? "yes" : (a.answer===false ? "no" : "–");
+    const cls = a.answer===true ? "yes" : (a.answer===false ? "no" : "");
+    inner += `<span class="abig ${cls}">${txt}</span><span class="qn">${a.prob_true!=null?("P(yes)="+a.prob_true.toFixed(3)):""}</span></div>`;
+    inner += `<div class="bars">${bar("yes",a.prob_true,a.answer===true)}${bar("no",a.prob_true==null?null:1-a.prob_true,a.answer===false)}</div>`;
+  } else if(a.type==="choice"){
+    inner += `<span class="abig">${esc(a.answer??"–")}</span><span class="qn">${a.confidence!=null?("conf="+a.confidence.toFixed(2)):""}</span></div>`;
+    inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
+      .map(([o,p])=>bar(o,p,String(o)===String(a.answer))).join("") + `</div>`;
+  } else if(a.type==="score"){
+    const lv = a.legend?.[a.answer] ?? "";
+    inner += `<span class="abig">${a.answer??"–"}</span><span class="qn">${esc(typeof lv==="string"?lv:JSON.stringify(lv))}</span></div>`;
+    inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
+      .map(([o,p])=>bar(o,p,false)).join("") + `</div>`;
+  }
+  if(ref && Array.isArray(ref.chunks) && ref.chunks.length){
+    const ids = ref.chunks.map(c=>c.id).join(", ");
+    inner += `<div class="meta"><span class="badge">refs: ${esc(ids)}</span><span>${ref.injected_chars} chars</span></div>`;
+  }
+  if(a.parse) inner += `<div class="meta"><span class="badge ${a.parse==="missing"?"bad":""}">control parse: ${esc(a.parse)}</span></div>`;
+  return inner;
+}
+
 function render(d,wall){
   const box = $("results"); box.innerHTML = "";
   const isRelay = d.via === "relay";
@@ -1404,59 +1615,38 @@ function render(d,wall){
     if(notes.pages_rendered) nn.push(notes.pages_rendered+" PDF page(s) rendered");
     if(notes.truncated) nn.push('<span class="badge warn">state truncated to cap</span>');
     if(nn.length){ const m=document.createElement("div"); m.className="meta"; m.innerHTML=nn.join(" "); box.appendChild(m) }
+    if(payload.reference_files && payload.reference_files.length){
+      const m = document.createElement("div"); m.className = "meta";
+      m.innerHTML = `<span class="badge">reference docs: ${esc(payload.reference_files.join(", "))}</span>`;
+      box.appendChild(m);
+    }
+    const qdefs = payload.questions || {}, refUsed = payload.references_used || {};
     for(const [qname,a] of Object.entries(payload.answers)){
       const el = document.createElement("div"); el.className="ans";
-      let inner = `<div class="qh"><span class="qn">${esc(qname)}</span>`;
-      if(a.type==="noul"){
-        const txt = a.answer===true ? "yes" : (a.answer===false ? "no" : "–");
-        const cls = a.answer===true ? "yes" : (a.answer===false ? "no" : "");
-        inner += `<span class="abig ${cls}">${txt}</span><span class="qn">${a.prob_true!=null?("P(yes)="+a.prob_true.toFixed(3)):""}</span></div>`;
-        inner += `<div class="bars">${bar("yes",a.prob_true,a.answer===true)}${bar("no",a.prob_true==null?null:1-a.prob_true,a.answer===false)}</div>`;
-      } else if(a.type==="choice"){
-        inner += `<span class="abig">${esc(a.answer??"–")}</span><span class="qn">${a.confidence!=null?("conf="+a.confidence.toFixed(2)):""}</span></div>`;
-        inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
-          .map(([o,p])=>bar(o,p,String(o)===String(a.answer))).join("") + `</div>`;
-      } else if(a.type==="score"){
-        const lv = a.legend?.[a.answer] ?? "";
-        inner += `<span class="abig">${a.answer??"–"}</span><span class="qn">${esc(typeof lv==="string"?lv:JSON.stringify(lv))}</span></div>`;
-        inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
-          .map(([o,p])=>bar(o,p,false)).join("") + `</div>`;
-      }
-      if(a.parse) inner += `<div class="meta"><span class="badge ${a.parse==="missing"?"bad":""}">control parse: ${esc(a.parse)}</span></div>`;
-      el.innerHTML = inner; box.appendChild(el);
+      el.innerHTML = answerHtml(qname, a, qdefs[qname], refUsed[qname]);
+      box.appendChild(el);
     }
     const u = payload.usage||{}; const tail=document.createElement("div"); tail.className="meta";
     tail.innerHTML = `<span>in ${u.input_tokens??"?"} · out ${u.output_tokens??"?"} tok</span>`;
     box.appendChild(tail);
-  } else if(payload && isRelay && payload.answers){
+  } else if(isRelay && d.parsed && d.parsed.answers){
     /* a relayed reply shaped like our own process responses renders as answers */
+    const p = d.parsed, qdefs = p.questions || {}, refUsed = p.references_used || {};
+    if(p.reference_files && p.reference_files.length){
+      const m = document.createElement("div"); m.className = "meta";
+      m.innerHTML = `<span class="badge">reference docs: ${esc(p.reference_files.join(", "))}</span>`;
+      box.appendChild(m);
+    }
+    for(const [qname,a] of Object.entries(p.answers)){
+      const el = document.createElement("div"); el.className="ans";
+      el.innerHTML = answerHtml(qname, a, qdefs[qname], refUsed[qname]);
+      box.appendChild(el);
+    }
   } else {
     const text = isRelay ? (d.body || "(empty response)") : JSON.stringify(d, null, 1);
     const el = document.createElement("div"); el.className="ans";
     el.innerHTML = `<pre class="raw">${esc(text)}</pre>`;
     box.appendChild(el);
-  }
-  if(isRelay && d.parsed && d.parsed.answers){
-    /* render relayed typed answers too */
-    for(const [qname,a] of Object.entries(d.parsed.answers)){
-      const el = document.createElement("div"); el.className="ans";
-      let inner = `<div class="qh"><span class="qn">${esc(qname)}</span>`;
-      if(a.type==="noul"){
-        const txt = a.answer===true?"yes":(a.answer===false?"no":"–");
-        inner += `<span class="abig ${a.answer===true?"yes":(a.answer===false?"no":"")}">${txt}</span>
-          <span class="qn">${a.prob_true!=null?("P(yes)="+a.prob_true.toFixed(3)):""}</span></div>`;
-        inner += `<div class="bars">${bar("yes",a.prob_true,a.answer===true)}${bar("no",a.prob_true==null?null:1-a.prob_true,a.answer===false)}</div>`;
-      } else if(a.type==="choice"){
-        inner += `<span class="abig">${esc(a.answer??"–")}</span></div>`;
-        inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
-          .map(([o,p])=>bar(o,p,String(o)===String(a.answer))).join("") + `</div>`;
-      } else if(a.type==="score"){
-        inner += `<span class="abig">${a.answer??"–"}</span></div>`;
-        inner += `<div class="bars">` + Object.entries(a.probabilities||{}).sort((x,y)=>y[1]-x[1])
-          .map(([o,p])=>bar(o,p,false)).join("") + `</div>`;
-      }
-      el.innerHTML = inner; box.appendChild(el);
-    }
   }
 }
 

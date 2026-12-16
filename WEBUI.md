@@ -11,7 +11,7 @@ differ in how content and questions get in and what the app is *for*.
 | status | keeper of the question-builder + free-text flow | current |
 | port | 9855 | 9856 |
 | content upload | JSON POST `{name, data_b64}` → server-side staging (`webui/uploads/`), browser sends by id | **multipart/form-data** — files ride the submit POST itself (`curl -F file=@doc.pdf`), no staging step. Types: text, PDF (pdftotext/pdftoppm), **.docx** (stdlib OOXML extraction), images |
-| questions | in-page question builder: many questions per ask, plus a free-text (prose) mode on gemma4 | one question configured per *settings* (text + type + options/levels); power users can pass a full `questions_json` per request |
+| questions | in-page question builder: many questions per ask, plus a free-text (prose) mode on gemma4 | one question configured per *settings* (text + type + options/levels + optional short guidance), or select a question-set JSON in the page to preview and batch questions (each with its own guidance); `questions_json` also works per request. Reference `.md`/`.txt` files can be attached for per-question snippet retrieval |
 | API endpoint | fixed: always this app | **configurable** in ⚙ Settings; drag-files-and-Submit becomes a test harness for any multipart endpoint (server-side relay, CORS never involved) |
 | backend | llama-server on registry ports, started by the app | same by default, plus **attach**: a ⚙ setting pointing /api/process at an already-running llama-server (`http://gpu-box:8080`) — nothing is started/stopped locally, no llama.cpp checkout needed, and the server's own metadata is validated against the chosen model before the first question |
 | persistence | `webui/` (uploads/, pages/, index.json) | `webui2/` (uploads/, pages/, settings.json) |
@@ -66,6 +66,12 @@ curl -F file=@invoice.pdf \
 curl -F file=@a.pdf -F file=@b.png -F 'text=pasted content …' \
      -F pdf_mode=pages \
      -F 'questions_json={"q1": {"type": "noul", "instructions": "Any amounts?"}}' \
+     http://<this-app-host>:9856/api/process
+
+# batched questions with differing short guidance + reference documents
+curl -F file=@document.pdf \
+     -F 'questions_json={"contains_hipaa":{"type":"noul","instructions":"HIPAA?","guidance":"count PHI"},"contains_itar":{"type":"noul","instructions":"ITAR?","guidance":"count USML data"}}' \
+     -F reference=@hipaa.md -F reference=@itar.md \
      http://<this-app-host>:9856/api/process
 
 # the browser flow and this one hit the same endpoint:

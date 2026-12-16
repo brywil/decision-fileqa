@@ -841,18 +841,29 @@ class ReferenceIndex:
         self._avgdl = (sum(self._lens) / len(self._lens)) if self._lens else 0.0
 
     @classmethod
-    def from_paths(cls, paths, max_chunk_chars=320):
-        files = discover_reference_files(paths)
+    def from_documents(cls, documents, max_chunk_chars=320):
+        """Build an index from in-memory (name, text) pairs (uploads/API)."""
         chunks = []
-        for path in files:
-            text = path.read_text(errors="replace")
-            for i, (heading, body) in enumerate(_split_reference_chunks(text, max_chunk_chars), 1):
+        for name, text in documents:
+            label = Path(str(name)).name or "reference"
+            stem = Path(label).stem
+            for i, (heading, body) in enumerate(
+                    _split_reference_chunks(str(text), max_chunk_chars), 1):
                 full = f"{heading}: {body}" if heading else body
-                chunks.append({"id": f"{path.stem}#{i}", "source": str(path),
+                chunks.append({"id": f"{stem}#{i}", "source": label,
                                "heading": heading, "text": full})
         if not chunks:
-            raise SystemExit("reference documents are empty: " + ", ".join(map(str, files)))
+            raise SystemExit("reference documents are empty")
         return cls(chunks)
+
+    @classmethod
+    def from_paths(cls, paths, max_chunk_chars=320):
+        files = discover_reference_files(paths)
+        docs = [(str(p), p.read_text(errors="replace")) for p in files]
+        try:
+            return cls.from_documents(docs, max_chunk_chars=max_chunk_chars)
+        except SystemExit:
+            raise SystemExit("reference documents are empty: " + ", ".join(map(str, files)))
 
     def search(self, query, top_k=2, min_score=0.0):
         if not self.chunks or top_k < 1:
