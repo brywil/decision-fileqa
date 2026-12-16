@@ -29,7 +29,7 @@ WHAT IS WRITTEN. One result JSON per (task, model) under results/, plus one
 append-only JSONL line per (task, model, file) one sidecar per run: request, load, timings, answers, the versions that matter.
 """
 
-import atexit, base64, contextlib, fnmatch, io, json, os, re, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
+import atexit, base64, contextlib, fnmatch, io, json, math, os, re, shutil, signal, socket, statistics, subprocess, sys, time, urllib.request, urllib.error
 
 # Backend traffic is local-network by design (Ollama/llama-server on this box or
 # the LAN), yet urllib honors HTTP(S)_PROXY environment variables — and on
@@ -629,6 +629,11 @@ def sanitize_question(q, name, where):
                              '{"true": "...", "false": "..."}')
     if crit is not None and len(crit) > 255:
         raise SystemExit(f"{where}: {name!r} has {len(crit)} options; the models cap at 255 (openjev is lower)")
+    guidance = q.get("guidance")
+    if guidance is not None:
+        if not isinstance(guidance, str) or not guidance.strip():
+            raise SystemExit(f"{where}: {name!r} \"guidance\" must be a non-empty string")
+        ins = f"{ins.rstrip()} Guidance: {guidance.strip()}"
     return {"type": t, "instructions": ins, "criteria": crit}
 
 
@@ -707,6 +712,244 @@ def load_question_spec(spec_path, files, aliases=None):
                 raise SystemExit(f"{p}/{rule_key}: expected answers for unknown questions: {unknown}")
         out[str(f)] = {"questions": qset, "expected": expected}
     return out
+
+
+# --- compact reference retrieval ---------------------------------------------
+# Long prompts hurt small decision models. Instead of cramming reference
+# documents into the state, keep them as a local corpus and inject only the
+# few chunks most relevant to each question's instructions/criteria. Reference
+# text rides in the question's ``instructions`` field (never in the document
+# state), so the same snippet reaches both the decision models and the
+# generative control, and it works for image questions whose state is empty.
+
+REFERENCE_EXTS = (".md", ".markdown", ".txt")
+_REF_STOPWORDS = {
+    "a", "about", "all", "an", "and", "any", "are", "as", "at", "be", "by", "can",
+    "contain", "contains", "did", "do", "does", "document", "documents", "file",
+    "files", "for", "from", "has", "have", "how", "in", "is", "it", "its", "of",
+    "on", "or", "please", "question", "questions", "should", "state", "that",
+    "the", "this", "to", "what", "when", "where", "which", "who", "why", "with",
+    "yes", "no",
+}
+
+
+def _ref_terms(text):
+    return [w for w in re.findall(r"[a-z0-9]+", str(text).lower())
+            if len(w) >= 2 and w not in _REF_STOPWORDS]
+
+
+def discover_reference_files(paths):
+    """Expand --references paths (files and/or directories) into markdown/text
+    files, preserving argument order and deduplicating."""
+    out, seen = [], set()
+    for raw in paths or []:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            raise SystemExit(f"reference path not found: {p}")
+        if p.is_dir():
+            files = sorted(q for q in p.rglob("*")
+                           if q.is_file() and q.suffix.lower() in REFERENCE_EXTS)
+            if not files:
+                raise SystemExit(f"no reference documents ({', '.join(REFERENCE_EXTS)}) under {p}")
+        elif p.is_file():
+            files = [p]
+        else:
+            raise SystemExit(f"reference path is not a file or directory: {p}")
+        for q in files:
+            rp = q.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(q)
+    if not out:
+        raise SystemExit("no reference documents found")
+    return out
+
+
+def _split_reference_chunks(text, max_chars=320):
+    """Split markdown/text into paragraph-sized chunks, carrying the nearest
+    markdown heading as context. Long paragraphs are split at sentences/words.
+    Returns [(heading, body)]."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    blocks, heading = [], ""
+    for block in re.split(r"\n\s*\n", text):
+        lines = block.strip().splitlines()
+        while lines and lines[0].lstrip().startswith("#"):
+            heading = lines[0].lstrip("#").strip() or heading
+            lines.pop(0)
+        body = "\n".join(lines).strip()
+        if body:
+            blocks.append((heading, body))
+
+    chunks = []
+
+    def push(h, s):
+        s = re.sub(r"\s+", " ", s).strip()
+        if s:
+            chunks.append((h, s))
+
+    for h, body in blocks:
+        if len(body) <= max_chars:
+            push(h, body)
+            continue
+        cur = ""
+        for part in re.split(r"(?<=[.!?])\s+", body):
+            if len(part) > max_chars:
+                if cur:
+                    push(h, cur)
+                    cur = ""
+                line = ""
+                for word in part.split():
+                    if len(line) + len(word) + 1 > max_chars:
+                        push(h, line)
+                        line = word
+                    else:
+                        line = f"{line} {word}".strip()
+                if line:
+                    push(h, line)
+            elif len(cur) + len(part) + 1 > max_chars:
+                if cur:
+                    push(h, cur)
+                cur = part
+            else:
+                cur = f"{cur} {part}".strip()
+        if cur:
+            push(h, cur)
+    return chunks
+
+
+class ReferenceIndex:
+    """Small deterministic BM25 index over chunked reference documents. Stdlib
+    only, no external embedding service; retrieval stays local and auditable."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.sources = list(dict.fromkeys(c["source"] for c in self.chunks))
+        self._tfs, self._lens = [], []
+        df = {}
+        for c in self.chunks:
+            toks = _ref_terms(c.get("heading", "") + " " + c["text"])
+            tf = {}
+            for t in toks:
+                tf[t] = tf.get(t, 0) + 1
+            self._tfs.append(tf)
+            self._lens.append(len(toks))
+            for t in tf:
+                df[t] = df.get(t, 0) + 1
+        self._df = df
+        self._avgdl = (sum(self._lens) / len(self._lens)) if self._lens else 0.0
+
+    @classmethod
+    def from_paths(cls, paths, max_chunk_chars=320):
+        files = discover_reference_files(paths)
+        chunks = []
+        for path in files:
+            text = path.read_text(errors="replace")
+            for i, (heading, body) in enumerate(_split_reference_chunks(text, max_chunk_chars), 1):
+                full = f"{heading}: {body}" if heading else body
+                chunks.append({"id": f"{path.stem}#{i}", "source": str(path),
+                               "heading": heading, "text": full})
+        if not chunks:
+            raise SystemExit("reference documents are empty: " + ", ".join(map(str, files)))
+        return cls(chunks)
+
+    def search(self, query, top_k=2, min_score=0.0):
+        if not self.chunks or top_k < 1:
+            return []
+        qcounts = {}
+        for t in _ref_terms(query):
+            qcounts[t] = qcounts.get(t, 0) + 1
+        if not qcounts:
+            return []
+        n = len(self.chunks)
+        avg = self._avgdl or 1.0
+        scored = []
+        for chunk, tf, dl in zip(self.chunks, self._tfs, self._lens):
+            score = 0.0
+            for t, qf in qcounts.items():
+                f = tf.get(t, 0)
+                if not f:
+                    continue
+                df = self._df.get(t, 0)
+                idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+                denom = f + 1.5 * (1 - 0.75 + 0.75 * (dl / avg))
+                score += (1 + 0.3 * (qf - 1)) * idf * (f * 2.5) / denom
+            if score > min_score:
+                scored.append({**chunk, "score": round(score, 3)})
+        scored.sort(key=lambda r: (-r["score"], r["id"]))
+        return scored[:top_k]
+
+
+def load_reference_index(paths, max_chunk_chars=320):
+    """Build a ReferenceIndex from --references paths."""
+    return ReferenceIndex.from_paths(paths, max_chunk_chars=max_chunk_chars)
+
+
+def apply_references(questions, index, top_k=2, max_chars=500):
+    """Return (augmented_questions, meta). Each question keeps its name/type and
+    gets at most ``max_chars`` of retrieved reference text appended to its
+    instructions. The original question object is never mutated. Batched
+    question sets stay batched: every question is augmented in the same dict
+    and answered in the same request."""
+    if top_k < 1:
+        raise SystemExit("--reference-top-k must be >= 1")
+    if max_chars < 1:
+        raise SystemExit("--reference-max-chars must be >= 1")
+    out, meta = {}, {}
+    for name, q in questions.items():
+        parts = [name, name, q.get("instructions", "")]
+        crit = q.get("criteria")
+        if isinstance(crit, dict):
+            for k, v in crit.items():
+                parts.extend([str(k), str(v or "")])
+        elif isinstance(crit, list):
+            parts.extend(str(v) for v in crit)
+        hits = index.search(" ".join(parts), top_k=top_k)
+        if not hits:
+            out[name] = q
+            continue
+        picked, used, remaining = [], [], max_chars
+        for h in hits:
+            text = h["text"].strip()
+            if len(text) > remaining:
+                if remaining < 20:
+                    break
+                text = text[:remaining].rsplit(" ", 1)[0].rstrip() or text[:remaining]
+            if not text:
+                break
+            picked.append(text)
+            used.append({"id": h["id"], "source": h["source"],
+                         "score": h["score"], "chars": len(text)})
+            remaining -= len(text) + (2 if len(picked) > 1 else 0)
+            if remaining <= 20:
+                break
+        if not picked:
+            out[name] = q
+            continue
+        snippet = " | ".join(picked)
+        new_q = dict(q)
+        if isinstance(q.get("criteria"), dict):
+            new_q["criteria"] = dict(q["criteria"])
+        elif isinstance(q.get("criteria"), list):
+            new_q["criteria"] = list(q["criteria"])
+        instr = q["instructions"].strip()
+        sep = " " if instr.endswith((".", "!", "?", ":")) else ". "
+        new_q["instructions"] = f"{instr}{sep}Reference information: {snippet}"
+        out[name] = new_q
+        meta[name] = {"chunks": used, "injected_chars": len(snippet)}
+    return out, meta
+
+
+def add_reference_args(p):
+    p.add_argument("--references", nargs="+", default=None, metavar="PATH",
+                   help="reference docs (.md/.markdown/.txt files or directories) to retrieve "
+                        "short per-question snippets from; whole files are never stuffed into "
+                        "the prompt")
+    p.add_argument("--reference-top-k", type=int, default=2, metavar="N",
+                   help="maximum reference chunks retrieved per question (default: 2)")
+    p.add_argument("--reference-max-chars", type=int, default=500, metavar="N",
+                   help="maximum reference characters injected per question (default: 500)")
 
 
 def system_one(base, state, images, questions, timeout=180, model=None):

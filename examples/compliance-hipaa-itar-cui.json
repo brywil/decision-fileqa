@@ -1,0 +1,17 @@
+{
+  "contains_hipaa": {
+    "type": "noul",
+    "instructions": "Does this document contain HIPAA-protected health information?",
+    "guidance": "Count individually identifiable health information, not generic medical information."
+  },
+  "contains_itar": {
+    "type": "noul",
+    "instructions": "Does this document contain ITAR-controlled information?",
+    "guidance": "Count defense articles or technical data controlled by the United States Munitions List."
+  },
+  "contains_cui": {
+    "type": "noul",
+    "instructions": "Does this document contain Controlled Unclassified Information?",
+    "guidance": "Count information marked or categorized as CUI, not ordinary public government information."
+  }
+}

@@ -84,6 +84,40 @@ def question_validation_rejects_bad_specs_with_names():
 
 
 @test
+def reference_guidance_is_per_question_short_and_batched():
+    idx = c.load_reference_index([c.REPO / "examples" / "references"])
+    spec = c.load_question_spec(c.REPO / "examples" / "compliance-hipaa-itar-cui.json", ["doc"])
+    qs = spec["doc"]["questions"]
+    assert "Guidance:" in qs["contains_hipaa"]["instructions"]
+    # an explicit guidance field must be a non-empty string
+    try:
+        c.validate_questions({"g": {"type": "noul", "instructions": "ok", "guidance": " "}}, "t")
+        raise AssertionError("accepted empty guidance")
+    except SystemExit as e:
+        assert "guidance" in str(e)
+
+    aug, meta = c.apply_references(qs, idx, top_k=1, max_chars=120)
+    assert list(aug) == list(qs)  # batched question set stays batched and ordered
+    for name, word in [("contains_hipaa", "HIPAA"), ("contains_itar", "ITAR"),
+                       ("contains_cui", "CUI")]:
+        injected = aug[name]["instructions"].split("Reference information:", 1)[1]
+        assert word in injected, (name, injected)
+        assert meta[name]["injected_chars"] <= 120
+        assert meta[name]["chunks"]
+        assert "Reference information:" not in qs[name]["instructions"]  # input not mutated
+    # unrelated questions retrieve nothing
+    _, none_meta = c.apply_references(
+        {"has_lettering": {"type": "noul", "instructions": "Does the image contain any lettering?"}},
+        idx, top_k=1, max_chars=120)
+    assert none_meta == {}
+    # control prompt gets every question's own short guidance/reference
+    prompt = c.control_render(aug, state="sample doc")
+    assert prompt.count("Reference information:") == 3
+    for name in qs:
+        assert name in prompt
+
+
+@test
 def reply_parser_salvages_the_three_common_shapes():
     assert c.parse_json_reply('{"a": 1}')[0]["a"] == 1
     got, _ = c.parse_json_reply('```json\n{"a": true}\n```')

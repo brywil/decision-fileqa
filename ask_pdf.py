@@ -31,8 +31,9 @@ from pathlib import Path
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
                         pdf_pages as c_pdf_pages, pdf_text as c_pdf_text,
+                        add_reference_args, apply_references,
                         chat_question, control_ask, control_extract, control_render, encode_image,
-                        import_pil, image_system_one, load_question_spec,
+                        import_pil, image_system_one, load_question_spec, load_reference_index,
                         normalize_systemone_answers, resolve_selection,
                         run_pass, split_server_arg, system_one)
 
@@ -109,6 +110,7 @@ def main():
     p.add_argument("--tag", default=None,
                    help="results tag: --tag intake writes results/pdf-text.intake.<model>.json and "
                         "results/pdf-page.intake.<model>.json")
+    add_reference_args(p)
     args = p.parse_args()
 
     files = [Path(f) for f in args.files] if args.files else [f for f in DEFAULT_FILES if f.exists()]
@@ -117,6 +119,10 @@ def main():
         raise SystemExit(f"no usable PDFs (--files or {SAMPLES_DIR}): {', '.join(map(str, missing))}")
     workdir = Path("/tmp/opencode/decision-fileqa-pages")
     workdir.mkdir(parents=True, exist_ok=True)
+    ref_index = load_reference_index(args.references) if args.references else None
+    ref_request = ({"references": ref_index.sources,
+                    "reference_top_k": args.reference_top_k,
+                    "reference_max_chars": args.reference_max_chars} if ref_index else {})
     task = ("pdf-text", "pdf-page")
     if args.tag:
         task = tuple(f"{t}.{args.tag}" for t in task)
@@ -144,9 +150,14 @@ def main():
             for pdf in files:
                 txt = pdf_text(pdf, args.max_chars)
                 entry = spec[str(pdf)] if spec else {"questions": PDF_TEXT_QUESTIONS, "expected": None}
-                text_items.append({"file": pdf, "state": txt, "qset": entry["questions"],
+                qset, ref_meta = entry["questions"], {}
+                if ref_index is not None:
+                    qset, ref_meta = apply_references(entry["questions"], ref_index,
+                                                      top_k=args.reference_top_k,
+                                                      max_chars=args.reference_max_chars)
+                text_items.append({"file": pdf, "state": txt, "qset": qset,
                                    "expected": entry["expected"],
-                                   "question_ids": list(entry["questions"])})
+                                   "question_ids": list(qset), "ref_meta": ref_meta})
 
             def make_request(srv, item):
                 t0 = time.time()
@@ -159,8 +170,11 @@ def main():
                     answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"],
                                                       model=getattr(srv, "loaded_id", None))
                 ms = (time.time() - t0) * 1000
-                return answers, ms, usage, {"state_chars": len(item["state"]), "images": 0,
-                                            "control_reply": raw, "n_questions": len(item["qset"])}
+                meta = {"state_chars": len(item["state"]), "images": 0,
+                        "control_reply": raw, "n_questions": len(item["qset"])}
+                if item.get("ref_meta"):
+                    meta["references_used"] = item["ref_meta"]
+                return answers, ms, usage, meta
 
             if isinstance(model, str):  # canned entry: Server path (start or attach)
                 run_pass(model, task[0], text_items, models_dir=args.models_dir,
@@ -168,14 +182,14 @@ def main():
                          server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
                          extra_request={"mode": "text-state", "max_chars": args.max_chars,
                                         "questions_spec": args.questions,
-                                        "files": [str(f) for f in files]})
+                                        "files": [str(f) for f in files], **ref_request})
             else:  # discovered model id on some backend — nothing local involved
                 run_pass(model.loaded_id, task[0], text_items, models_dir=args.models_dir,
                          llama_server=args.llama_server, keep=False, make_request=make_request,
                          handle=model,
                          extra_request={"mode": "text-state", "max_chars": args.max_chars,
                                         "questions_spec": args.questions,
-                                        "files": [str(f) for f in files]})
+                                        "files": [str(f) for f in files], **ref_request})
 
         # ---- pass 2: page images ------------------------------------------------
         if args.mode in ("both", "pages"):
@@ -188,11 +202,16 @@ def main():
                         spec = load_question_spec(args.page_questions, [page],
                                                   aliases={str(page): str(pdf)})
                         entry = spec[str(page)]
-                    page_items.append({"file": page, "qset": (entry or {}).get(
-                                          "questions", PDF_PAGE_QUESTIONS),
+                    qset = (entry or {}).get("questions", PDF_PAGE_QUESTIONS)
+                    ref_meta = {}
+                    if ref_index is not None:
+                        qset, ref_meta = apply_references(qset, ref_index,
+                                                          top_k=args.reference_top_k,
+                                                          max_chars=args.reference_max_chars)
+                    page_items.append({"file": page, "qset": qset,
                                        "expected": (entry or {}).get("expected"),
-                                       "question_ids": list((entry or {}).get(
-                                           "questions", PDF_PAGE_QUESTIONS)),
+                                       "question_ids": list(qset),
+                                       "ref_meta": ref_meta,
                                        "urls": [encode_image(Image.open(page), 1024)],
                                        "pdf": pdf,
                                        "gt_file": str(pdf)})
@@ -206,9 +225,12 @@ def main():
                     answers, usage, raw = control_ask(srv.base, item["urls"], item["qset"],
                                                       model=getattr(srv, "loaded_id", None))
                 ms = (time.time() - t0) * 1000
-                return answers, ms, usage, {"state": "page image", "images": 1,
-                                            "source_pdf": str(item["pdf"]),
-                                            "control_reply": raw, "n_questions": len(item["qset"])}
+                meta = {"state": "page image", "images": 1,
+                        "source_pdf": str(item["pdf"]),
+                        "control_reply": raw, "n_questions": len(item["qset"])}
+                if item.get("ref_meta"):
+                    meta["references_used"] = item["ref_meta"]
+                return answers, ms, usage, meta
 
             # the LAST run_pass cleans up the server it started; --keep from a
             # previous pass means this one reuses it, so no reload in between
@@ -218,14 +240,14 @@ def main():
                          server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
                          extra_request={"mode": "page-images", "dpi": args.dpi, "max_pages": args.max_pages,
                                         "page_questions_spec": args.page_questions,
-                                        "files": [str(f) for f in files]})
+                                        "files": [str(f) for f in files], **ref_request})
             else:  # discovered model id — the backend is foreign; no lifecycle here
                 run_pass(model.loaded_id, task[1], page_items, models_dir=args.models_dir,
                          llama_server=args.llama_server, keep=False, make_request=make_request,
                          handle=model,
                          extra_request={"mode": "page-images", "dpi": args.dpi, "max_pages": args.max_pages,
                                         "page_questions_spec": args.page_questions,
-                                        "files": [str(f) for f in files]})
+                                        "files": [str(f) for f in files], **ref_request})
 
 
 if __name__ == "__main__":

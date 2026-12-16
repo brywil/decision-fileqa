@@ -176,6 +176,40 @@ like a venue"); and expect a good model's **score levels to print near-integers*
 sharpness is a feature, a fractional level usually means the model couldn't
 place the state.
 
+### Short per-question guidance and reference documents
+
+All questions for a state are already **batched into one request** (`ask_text.py`
+and the text pass of `ask_pdf.py` send the whole question set in one POST; image
+passes batch too unless the backend needs the pplx-decider workaround). Keep
+that batching, and give each question its own short context instead of adding a
+long shared preamble:
+
+- Optional `"guidance"` on a question appends a short rule to that question's
+  `instructions` before validation (works in decision and control paths).
+- `--references PATH ...` loads local `.md`/`.markdown`/`.txt` files or
+  directories, chunks them, and retrieves the best-matching snippets **per
+  question** with a small deterministic BM25 index. Only a capped excerpt is
+  injected into that question's `instructions`; whole documents never enter the
+  prompt, and `--reference-top-k` / `--reference-max-chars` (defaults 2 / 500)
+  bound the added context. The results sidecar records which chunks were used
+  under `references_used`.
+
+Example — three compliance questions batched over one document, each with its
+own guidance and retrieved snippet:
+
+```sh
+python ask_pdf.py --files document.pdf --mode text \
+  --questions examples/compliance-hipaa-itar-cui.json \
+  --references examples/references --tag compliance
+python ask_text.py --files notes.txt \
+  --questions examples/compliance-hipaa-itar-cui.json \
+  --references examples/references --tag compliance
+```
+
+`examples/compliance-hipaa-itar-cui.json` shows the shape (`contains_hipaa`,
+`contains_itar`, `contains_cui` with distinct `guidance`); `examples/references/`
+holds short synthetic definitions used by the retrieval demo and tests.
+
 ## The web UIs
 
 Two local web apps on the same machinery (`WEBUI.md` has the full tour):

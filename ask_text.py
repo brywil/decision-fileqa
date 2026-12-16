@@ -23,7 +23,8 @@ import argparse, time
 from pathlib import Path
 
 from dqa_common import (DEFAULT_MODELS_DIR, MODELS, SAMPLES_DIR,
-                        control_ask, load_question_spec, normalize_systemone_answers,
+                        add_reference_args, apply_references, control_ask, load_question_spec,
+                        load_reference_index, normalize_systemone_answers,
                         resolve_selection, run_pass, split_server_arg, system_one)
 
 DEFAULT_FILES = [SAMPLES_DIR / "greenhouse-notes.md", SAMPLES_DIR / "changelog-1.4.2.txt"]
@@ -76,6 +77,7 @@ def main():
     p.add_argument("--tag", default=None,
                    help="results tag: --tag intake writes results/text.intake.<model>.json so a "
                         "custom sweep never clobbers the default sidecars")
+    add_reference_args(p)
     args = p.parse_args()
 
     files = [Path(f) for f in args.files] if args.files else [f for f in DEFAULT_FILES if f.exists()]
@@ -91,13 +93,20 @@ def main():
         entry_for = lambda f: spec[str(f)]  # noqa: E731
     else:
         entry_for = lambda f: {"questions": TEXT_QUESTIONS, "expected": None}  # noqa: E731
+    ref_index = load_reference_index(args.references) if args.references else None
 
     items = []
     for f in files:
         text = f.read_text(errors="replace")[:args.max_chars]
         entry = entry_for(f)
-        items.append({"file": f, "state": text, "qset": entry["questions"],
-                      "expected": entry["expected"], "question_ids": list(entry["questions"])})
+        qset, ref_meta = entry["questions"], {}
+        if ref_index is not None:
+            qset, ref_meta = apply_references(entry["questions"], ref_index,
+                                              top_k=args.reference_top_k,
+                                              max_chars=args.reference_max_chars)
+        items.append({"file": f, "state": text, "qset": qset,
+                      "expected": entry["expected"], "question_ids": list(qset),
+                      "ref_meta": ref_meta})
 
     def make_request(srv, item):
         t0 = time.time()
@@ -111,8 +120,11 @@ def main():
             answers, usage, raw = control_ask(srv.base, [], item["qset"], state=item["state"],
                                               model=getattr(srv, "loaded_id", None))
         ms = (time.time() - t0) * 1000
-        return answers, ms, usage, {"state_chars": len(item["state"]), "images": 0,
-                                    "control_reply": raw, "n_questions": len(item["qset"])}
+        meta = {"state_chars": len(item["state"]), "images": 0,
+                "control_reply": raw, "n_questions": len(item["qset"])}
+        if item.get("ref_meta"):
+            meta["references_used"] = item["ref_meta"]
+        return answers, ms, usage, meta
 
     if args.list_models:
         print("discovered (backend order: --backend / $DQA_BACKEND_URL / Ollama :11434 / :8080 / registry):")
@@ -128,6 +140,9 @@ def main():
     if not descs and attach_url is None:
         print("[models] nothing discoverable; falling back to the canned registry "
               "(fetch.sh will bring the weights)")
+    ref_request = ({"references": ref_index.sources,
+                    "reference_top_k": args.reference_top_k,
+                    "reference_max_chars": args.reference_max_chars} if ref_index else {})
     task_name = "text" + (f".{args.tag}" if args.tag else "")
     for model in selection:
         if isinstance(model, str):  # canned registry entry: Server path (start or attach)
@@ -136,14 +151,14 @@ def main():
                      llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
                      server_url=attach_url if attach_url and (not attach_name or attach_name == model) else None,
                      extra_request={"max_chars": args.max_chars, "questions_spec": args.questions,
-                                    "files": [str(f) for f in files]})
+                                    "files": [str(f) for f in files], **ref_request})
         else:  # discovered model id on some backend — nothing local involved
             run_pass(model.loaded_id, task_name, items,
                      models_dir=args.models_dir,
                      llama_server=args.llama_server, keep=args.keep_server, make_request=make_request,
                      handle=model,
                      extra_request={"max_chars": args.max_chars, "questions_spec": args.questions,
-                                    "files": [str(f) for f in files]})
+                                    "files": [str(f) for f in files], **ref_request})
 
 
 if __name__ == "__main__":
